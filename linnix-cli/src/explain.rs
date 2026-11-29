@@ -50,6 +50,16 @@ pub struct IncidentView {
     pub recovery_time_ms: Option<i64>,
 }
 
+fn query_failed(status: reqwest::StatusCode, detail: Option<&str>) -> String {
+    match detail {
+        Some(msg) => format!(
+            "incident query failed: {status}: {}",
+            strip_terminal_controls(msg)
+        ),
+        None => format!("incident query failed: {status}"),
+    }
+}
+
 /// Keeps `null` distinguishable from a missing key.
 ///
 /// Serde's own `Option` impl answers "was it null *or* absent" with one
@@ -300,7 +310,12 @@ pub async fn run_explain(
         return Err("cognitod has no incident store configured".into());
     }
     if !resp.status().is_success() {
-        return Err(format!("incident query failed: {}", resp.status()).into());
+        // A fleet hub explains its refusals ("exported by an agent that does
+        // not send its trigger readings; upgrade the agent..."); a bare
+        // status code would hide the one thing the operator can act on.
+        let status = resp.status();
+        let detail = crate::mcp::error_message(&resp.text().await.unwrap_or_default());
+        return Err(query_failed(status, detail.as_deref()).into());
     }
 
     let incident: IncidentView = resp.json().await?;
@@ -311,6 +326,21 @@ pub async fn run_explain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_failure_carries_the_server_message_without_terminal_controls() {
+        let status = reqwest::StatusCode::UNPROCESSABLE_ENTITY;
+        let msg = query_failed(status, Some("upgrade the agent\x1b[2J\x1b[H"));
+        assert!(
+            msg.contains("422 Unprocessable Entity: upgrade the agent"),
+            "{msg}"
+        );
+        assert!(!msg.contains('\x1b'), "{msg:?}");
+        assert_eq!(
+            query_failed(status, None),
+            "incident query failed: 422 Unprocessable Entity"
+        );
+    }
 
     fn incident() -> IncidentView {
         IncidentView {

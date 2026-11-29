@@ -789,7 +789,7 @@ const MAX_ERROR_MESSAGE: usize = 300;
 /// as a fleet hub sends ("/system describes one node's live processes...").
 /// It turns a bare status into an instruction the agent can act on. Cut at
 /// a char boundary, so a hostile or broken server cannot flood the context.
-fn error_message(body: &str) -> Option<String> {
+pub(crate) fn error_message(body: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let msg = v.get("error")?.get("message")?.as_str()?.trim();
     if msg.is_empty() {
@@ -829,7 +829,7 @@ fn event_loss_note(status: &Status) -> String {
         return String::new();
     }
     // rb_overflows/rate_limited/listener_queue_drops are lifetime counters
-    // since cognitod started, not scoped to any particular query's window --
+    // since cognitod started (a fleet hub sums each node's), not scoped to any particular query's window --
     // a single overflow from days ago would otherwise make every later query
     // claim *its* result may be incomplete, which the counters cannot
     // support. listener_queue_drops covers a third loss path the other two
@@ -841,9 +841,10 @@ fn event_loss_note(status: &Status) -> String {
     };
     format!(
         "WARNING: {} ring-buffer overflow(s), {} rate-limited event(s), and {} queue-dropped \
-         event(s) since cognitod started (lifetime totals, not scoped to this query's window): \
-         some kernel events have been dropped before reaching cognitod, so a result may be \
-         incomplete if loss happened to occur during the queried window.\n",
+         event(s) since the daemon started (lifetime totals, summed over its nodes when this is \
+         a fleet hub; not scoped to this query's window): some kernel events were dropped \
+         before the daemon processed them, so a result may be incomplete if loss happened to \
+         occur during the queried window.\n",
         status.rb_overflows, status.rate_limited, queue_drops_str
     )
 }
