@@ -8,6 +8,7 @@
 //! | 200 / 202   | accepted (202) or dup (200) | delete local batch               |
 //! | 409         | key reused, body differs | quarantine + local diagnostic, no retry |
 //! | 413 / 422   | invalid request          | quarantine, do not loop             |
+//! | 401 / 403   | key revoked, wrong, or the wrong role | keep spooled, back off, log the fix |
 //! | other 4xx   | client error             | quarantine, do not loop             |
 //! | 429 / 5xx   | transient                | exponential backoff + jitter, honor `Retry-After` |
 //! | transport error | network failure      | same as transient                     |
@@ -29,6 +30,10 @@ pub enum SendDecision {
     Acked,
     /// 409/413/422/other 4xx: move to quarantine, never retry.
     Quarantine { reason: String },
+    /// 401/403: the edge refused the key, not the batch. The batch is
+    /// fine and must survive until an operator fixes the token, so it stays
+    /// spooled and the exporter backs off.
+    AuthRejected { status: u16 },
     /// 429/5xx/network error: keep spooled, retry after `retry_after`.
     Retry { retry_after: Duration },
 }
@@ -46,6 +51,10 @@ pub fn classify_status(status: u16) -> SendDecision {
         422 => SendDecision::Quarantine {
             reason: "422: edge rejected the batch as a schema violation".to_string(),
         },
+        // A revoked key, a typo, or a hub reader key in LINNIX_CLOUD_TOKEN:
+        // a configuration fault on this node. Quarantining would retire
+        // every batch until someone noticed.
+        401 | 403 => SendDecision::AuthRejected { status },
         429 => SendDecision::Retry {
             retry_after: BACKOFF_BASE,
         },
@@ -197,6 +206,12 @@ mod tests {
             classify_status(400),
             SendDecision::Quarantine { .. }
         ));
+        for status in [401, 403] {
+            assert_eq!(
+                classify_status(status),
+                SendDecision::AuthRejected { status }
+            );
+        }
         assert!(matches!(classify_status(429), SendDecision::Retry { .. }));
         assert!(matches!(classify_status(500), SendDecision::Retry { .. }));
         assert!(matches!(classify_status(503), SendDecision::Retry { .. }));

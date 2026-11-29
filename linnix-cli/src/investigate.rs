@@ -516,7 +516,11 @@ pub async fn run_investigate(
         );
     }
     if !resp.status().is_success() {
-        return Err(format!("attribution query failed: {}", resp.status()).into());
+        // A fleet hub says which key it wanted ("this is an agent key...
+        // reads need a reader key"); keep that, not just the status.
+        let status = resp.status();
+        let detail = crate::mcp::error_message(&resp.text().await.unwrap_or_default());
+        return Err(crate::explain::query_failed("attribution", status, detail.as_deref()).into());
     }
 
     let body: AttributionResponse = resp.json().await?;

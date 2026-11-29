@@ -1639,3 +1639,35 @@ fn a_pid_only_incident_target_is_not_dropped_from_the_headline() {
         "a pid-only target must not vanish from the headline: {headline}"
     );
 }
+
+#[test]
+fn a_rejected_key_says_what_the_server_says_not_generic_token_advice() {
+    // A fleet hub refuses an agent key on its read routes and says so. The
+    // operator did set LINNIX_API_TOKEN -- to the wrong key -- so the
+    // generic advice would send them to fix something that is not broken.
+    let server = MockServer::start();
+    let refusal = r#"{"error":{"code":"wrong_key_role","message":"this is an agent key, which can only ingest evidence; reads need a reader key","request_id":"r"}}"#;
+    // A hub refuses every read route with an agent key.
+    server.mock(|when, then| {
+        when.method(GET);
+        then.status(403)
+            .header("content-type", "application/json")
+            .body(refusal);
+    });
+    let mut client = McpClient::spawn(&server.base_url());
+    let (text, is_error) = client.call_tool("linnix_system_health", json!({}));
+    assert!(is_error, "{text}");
+    assert!(text.contains("403"), "{text}");
+    assert!(text.contains("reads need a reader key"), "{text}");
+    assert!(!text.contains("set LINNIX_API_TOKEN"), "{text}");
+
+    // Without a reason in the body, the generic advice still applies.
+    let bare = MockServer::start();
+    bare.mock(|when, then| {
+        when.method(GET);
+        then.status(401).body("");
+    });
+    let mut client = McpClient::spawn(&bare.base_url());
+    let (text, _) = client.call_tool("linnix_system_health", json!({}));
+    assert!(text.contains("set LINNIX_API_TOKEN"), "{text}");
+}

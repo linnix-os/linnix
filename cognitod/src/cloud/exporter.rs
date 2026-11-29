@@ -430,6 +430,18 @@ impl Exporter {
                     }
                     self.consecutive_failures = 0;
                 }
+                SendDecision::AuthRejected { status } => {
+                    self.consecutive_failures += 1;
+                    let delay = (self.backoff)(self.consecutive_failures);
+                    error!(
+                        "[cloud] edge refused the API key ({status}): check that \
+                         LINNIX_CLOUD_TOKEN holds an active agent key (a hub reader key cannot \
+                         ingest). Batches stay spooled; retrying in {delay:?} ({} consecutive)",
+                        self.consecutive_failures
+                    );
+                    tokio::time::sleep(delay).await;
+                    break;
+                }
                 SendDecision::Retry { retry_after } => {
                     self.consecutive_failures += 1;
                     let delay = retry_after.max((self.backoff)(self.consecutive_failures));
@@ -1285,6 +1297,37 @@ mod tests {
         )
         .unwrap();
         assert!(note.contains("409"), "quarantine note explains why: {note}");
+    }
+
+    #[tokio::test]
+    async fn mock_edge_auth_rejection_keeps_the_batch_spooled() {
+        // A revoked key or a reader key in LINNIX_CLOUD_TOKEN: the batch
+        // waits for the fix instead of being retired to quarantine.
+        let (url, edge) = spawn_mock_edge().await;
+        {
+            let mut script = edge.script.lock().unwrap();
+            script.push_back((401, None));
+            script.push_back((403, None));
+            script.push_back((202, None));
+        }
+        let mut h = harness(&url).await;
+        h.store
+            .insert(&sample_incident(None, "fork_storm", None))
+            .await
+            .unwrap();
+        h.exporter.tick().await;
+        h.exporter.seal_and_spool().await;
+        for expected_failures in [1, 2] {
+            h.exporter.drain().await;
+            assert_eq!(h.exporter.spool.batch_count(), 1, "kept for the fix");
+            assert_eq!(h.exporter.spool.quarantine_batch_count(), 0);
+            assert_eq!(h.exporter.consecutive_failures, expected_failures);
+        }
+        // The token is fixed: the same batch goes through.
+        h.exporter.drain().await;
+        assert_eq!(h.exporter.spool.batch_count(), 0);
+        let requests = edge.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
     }
 
     fn sample_attribution(event: &str, offender: &str) -> crate::collectors::psi::BlameAttribution {

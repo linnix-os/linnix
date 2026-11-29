@@ -269,12 +269,22 @@ impl LinnixMcp {
                 )));
             }
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                return Err(FetchError::fatal(format!(
-                    "cognitod rejected the request to {path} ({}). It was started with an API \
-                     token; set LINNIX_API_TOKEN in the environment this MCP server is \
-                     launched with.",
-                    resp.status()
-                )));
+                // The server's own reason wins when it gives one: a fleet hub
+                // says "this is an agent key... reads need a reader key",
+                // and the generic advice below would send the operator to
+                // set a variable they have already set.
+                let status = resp.status();
+                let detail = error_message(&resp.text().await.unwrap_or_default());
+                return Err(FetchError::fatal(match detail {
+                    Some(msg) => {
+                        format!("cognitod rejected the request to {path} ({status}): {msg}")
+                    }
+                    None => format!(
+                        "cognitod rejected the request to {path} ({status}). It was started \
+                         with an API token; set LINNIX_API_TOKEN in the environment this MCP \
+                         server is launched with."
+                    ),
+                }));
             }
             status if !status.is_success() => {
                 let detail = error_message(&resp.text().await.unwrap_or_default());
