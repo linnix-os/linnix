@@ -326,6 +326,9 @@ mod tests {
                 blame_series_active: 0,
                 blame_series_evicted_total: 0,
                 blame_series_evicted_delta: 0,
+                rb_overflows: None,
+                rate_limited: None,
+                listener_queue_drops: None,
             }),
         }
     }
