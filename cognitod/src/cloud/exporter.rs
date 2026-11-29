@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::attribution::BlameMetrics;
 use crate::incidents::{ExportedAttribution, Incident, IncidentStore};
+use crate::metrics::Metrics;
 
 use super::identity::IdentityStore;
 use super::model::{
@@ -46,6 +47,9 @@ pub struct ExporterConfig {
     pub export_process_identity: bool,
     pub state_dir: PathBuf,
     pub quality: QualitySnapshot,
+    /// Source of the kernel event-loss counters reported in heartbeats.
+    /// `None` omits them, which a hub reads as unknown.
+    pub loss_counters: Option<Arc<Metrics>>,
 }
 
 /// Attribution-quality inputs captured at startup.
@@ -491,6 +495,17 @@ impl Exporter {
                     as u32,
                 blame_series_evicted_total: evicted_total,
                 blame_series_evicted_delta: evicted_delta,
+                rb_overflows: self.config.loss_counters.as_ref().map(|m| m.rb_overflows()),
+                rate_limited: self
+                    .config
+                    .loss_counters
+                    .as_ref()
+                    .map(|m| m.rate_limited_events()),
+                listener_queue_drops: self
+                    .config
+                    .loss_counters
+                    .as_ref()
+                    .map(|m| m.listener_queue_drops()),
             }),
         })
     }
@@ -547,8 +562,9 @@ impl Exporter {
         let detection_type = detection_type_for(&incident.event_type)?.to_string();
         let occurred = incident.timestamp;
         let (window_start, window_end) = detection_window(incident);
-        let details = scrub_snapshot(incident.system_snapshot.as_deref(), self.policy)
+        let mut details = scrub_snapshot(incident.system_snapshot.as_deref(), self.policy)
             .unwrap_or_else(|| Value::Object(Default::default()));
+        add_trigger(&mut details, incident);
         let instance = self.identity.agent_instance_id();
         Some(Event {
             event_id: format!("incident-{id}"),
@@ -635,6 +651,36 @@ impl Exporter {
     }
 }
 
+/// The readings and action recorded when the incident fired, under
+/// `details.trigger`, so a fleet hub can render the incident as cognitod's
+/// own `/incidents/{id}` does.
+///
+/// Only columns written once at insert: `psi_after`/`recovery_time_ms` are
+/// filled in later, and rebuilding an event after a crash must reproduce the
+/// bytes the edge may already hold, or it answers 409 and quarantines the
+/// batch. `target_pid`/`target_name` are process identity and stay out.
+/// A snapshot that already carries a `trigger` key keeps its own.
+fn add_trigger(details: &mut Value, incident: &Incident) {
+    if let Value::Object(map) = details {
+        map.entry("trigger").or_insert_with(|| {
+            // `action` is what the daemon did locally ("alert", "kill");
+            // the payload's own `action` is the export contract's "observe".
+            serde_json::json!({
+                "action": incident.action,
+                "psi_cpu": reading(incident.psi_cpu),
+                "psi_memory": reading(incident.psi_memory),
+                "cpu_percent": reading(incident.cpu_percent),
+            })
+        });
+    }
+}
+
+/// A stored f32 reading at two decimals, so 12.34 exports as 12.34 and not
+/// as its f64 widening 12.34000015258789. Pure, so replay stays byte-stable.
+fn reading(v: f32) -> f64 {
+    (f64::from(v) * 100.0).round() / 100.0
+}
+
 /// Detection window from the snapshot's `window_secs` when present,
 /// otherwise a 60s window ending at the incident timestamp.
 fn detection_window(incident: &Incident) -> (i64, i64) {
@@ -716,6 +762,7 @@ mod tests {
             node_id_override: Some("node_test".to_string()),
             export_process_identity: false,
             state_dir: state_dir.to_path_buf(),
+            loss_counters: None,
             quality: QualitySnapshot {
                 transport: "userspace".to_string(),
                 btf_available: false,
@@ -809,13 +856,76 @@ mod tests {
         // No window_secs in the snapshot: 60s window ending at the incident.
         assert_eq!(payload.window.start, rfc3339(1_700_000_000 - 60));
         assert_eq!(payload.window.end, rfc3339(1_700_000_000));
-        // Invalid snapshots export as empty details, never invented ones.
+        // Invalid snapshots export no snapshot facts, never invented ones:
+        // only the trigger readings recorded with the incident.
         let broken = sample_incident(Some(2), "memory_leak", Some("not json"));
         let event = h.exporter.detection_event(&broken).unwrap();
         let EventPayload::Detection(payload) = event.payload else {
             panic!("expected detection payload");
         };
-        assert_eq!(payload.details, Value::Object(Default::default()));
+        let keys: Vec<_> = payload.details.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["trigger"]);
+    }
+
+    #[tokio::test]
+    async fn detection_carries_trigger_readings_but_not_the_target() {
+        let h = harness("http://127.0.0.1:9/unused").await;
+        let mut incident =
+            sample_incident(Some(1), "cpu_starvation", Some(r#"{"window_secs":10}"#));
+        incident.psi_cpu = 42.37;
+        incident.psi_memory = 1.5;
+        incident.cpu_percent = 97.1;
+        incident.action = "kill".to_string();
+        incident.target_pid = Some(4242);
+        incident.target_name = Some("secret-batch-job".to_string());
+        let event = h.exporter.detection_event(&incident).unwrap();
+        let text = serde_json::to_string(&event).unwrap();
+        let EventPayload::Detection(payload) = event.payload else {
+            panic!("expected detection payload");
+        };
+        assert_eq!(
+            payload.details["trigger"],
+            serde_json::json!({"action": "kill", "psi_cpu": 42.37, "psi_memory": 1.5, "cpu_percent": 97.1})
+        );
+        assert!(
+            !text.contains("4242") && !text.contains("secret-batch-job"),
+            "{text}"
+        );
+        // Columns filled in after the fact must not change the rebuilt body,
+        // or a replay after a crash is a 409 at the edge.
+        let mut later = incident.clone();
+        later.psi_after = Some(3.0);
+        later.recovery_time_ms = Some(1200);
+        later.llm_analysis = Some("analysis".to_string());
+        assert_eq!(
+            text,
+            serde_json::to_string(&h.exporter.detection_event(&later).unwrap()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reports_kernel_loss_counters_only_when_known() {
+        let mut h = harness("http://127.0.0.1:9/unused").await;
+        let hb = serde_json::to_value(h.exporter.heartbeat_event().unwrap()).unwrap();
+        for key in ["rb_overflows", "rate_limited", "listener_queue_drops"] {
+            assert!(
+                hb["payload"].get(key).is_none(),
+                "{key}: unknown, so absent"
+            );
+        }
+
+        let metrics = Arc::new(Metrics::new());
+        metrics.inc_rb_overflow();
+        metrics.inc_rb_overflow();
+        metrics.record_listener_queue_drop(0);
+        h.exporter.config.loss_counters = Some(metrics);
+        let hb = serde_json::to_value(h.exporter.heartbeat_event().unwrap()).unwrap();
+        assert_eq!(hb["payload"]["rb_overflows"], 2);
+        assert_eq!(hb["payload"]["listener_queue_drops"], 1);
+        assert_eq!(
+            hb["payload"]["rate_limited"], 0,
+            "measured zero, so present"
+        );
     }
 
     #[tokio::test]

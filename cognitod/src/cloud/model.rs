@@ -130,6 +130,17 @@ pub struct HeartbeatPayload {
     pub blame_series_active: u32,
     pub blame_series_evicted_total: u64,
     pub blame_series_evicted_delta: u64,
+    /// Kernel events this daemon lost before processing them, lifetime since
+    /// it started: the same three counters its own `/status` serves. A hub
+    /// needs them to tell "no attribution because nothing stalled" from "no
+    /// attribution because events were dropped". Omitted (unknown, never 0)
+    /// when the exporter runs without a metrics source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rb_overflows: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limited: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listener_queue_drops: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -322,6 +333,9 @@ mod tests {
                 blame_series_active: 0,
                 blame_series_evicted_total: 0,
                 blame_series_evicted_delta: 0,
+                rb_overflows: None,
+                rate_limited: None,
+                listener_queue_drops: None,
             }),
         };
         let v: serde_json::Value = serde_json::to_value(&event).unwrap();

@@ -277,9 +277,11 @@ impl LinnixMcp {
                 )));
             }
             status if !status.is_success() => {
-                return Err(FetchError::fatal(format!(
-                    "cognitod returned {status} for {path}"
-                )));
+                let detail = error_message(&resp.text().await.unwrap_or_default());
+                return Err(FetchError::fatal(match detail {
+                    Some(msg) => format!("cognitod returned {status} for {path}: {msg}"),
+                    None => format!("cognitod returned {status} for {path}"),
+                }));
             }
             _ => {}
         }
@@ -780,6 +782,26 @@ fn readiness_note(readiness: &Readiness) -> String {
     }
 }
 
+/// The longest server-supplied error message passed through to the agent.
+const MAX_ERROR_MESSAGE: usize = 300;
+
+/// The `message` from an error body shaped `{"error": {"message": ...}}`,
+/// as a fleet hub sends ("/system describes one node's live processes...").
+/// It turns a bare status into an instruction the agent can act on. Cut at
+/// a char boundary, so a hostile or broken server cannot flood the context.
+fn error_message(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let msg = v.get("error")?.get("message")?.as_str()?.trim();
+    if msg.is_empty() {
+        return None;
+    }
+    let mut cut: String = msg.chars().take(MAX_ERROR_MESSAGE).collect();
+    if cut.len() < msg.len() {
+        cut.push('…');
+    }
+    Some(cut)
+}
+
 /// `/readyz` only says whether kernel instrumentation is attached, not
 /// whether every event it produced actually reached cognitod. A perf-buffer
 /// overflow or the rate limiter dropping events can also leave a window
@@ -797,9 +819,10 @@ fn event_loss_note(status: &Status) -> String {
 
     if status.rb_overflows == 0 && status.rate_limited == 0 && queue_drops == 0 {
         if queue_drops_unknown {
-            return "WARNING: this daemon predates the listener_queue_drops counter, so \
-                     whether it dropped events under listener-queue backpressure is unknown: a \
-                     result may be incomplete even though no ring-buffer overflow or \
+            return "WARNING: this server does not report the listener_queue_drops counter \
+                     (an older cognitod, or a fleet hub whose nodes do not export it), so \
+                     whether events were dropped under listener-queue backpressure is unknown: \
+                     a result may be incomplete even though no ring-buffer overflow or \
                      rate-limiting was reported.\n"
                 .to_string();
         }
@@ -1193,4 +1216,39 @@ pub async fn serve(client: &reqwest::Client, base: &str) -> Result<(), Box<dyn E
         .await?;
     service.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod error_message_tests {
+    use super::error_message;
+
+    #[test]
+    fn passes_a_hub_error_message_through() {
+        let body = r#"{"error":{"code":"not_on_hub","message":"/system describes one node's live processes","request_id":"r"}}"#;
+        assert_eq!(
+            error_message(body).as_deref(),
+            Some("/system describes one node's live processes")
+        );
+    }
+
+    #[test]
+    fn ignores_bodies_without_one() {
+        for body in [
+            "",
+            "not json",
+            "{}",
+            r#"{"error":"flat"}"#,
+            r#"{"error":{"message":"  "}}"#,
+        ] {
+            assert_eq!(error_message(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn bounds_a_long_message() {
+        let body = serde_json::json!({"error": {"message": "é".repeat(5000)}}).to_string();
+        let msg = error_message(&body).unwrap();
+        assert_eq!(msg.chars().count(), super::MAX_ERROR_MESSAGE + 1);
+        assert!(msg.ends_with('…'));
+    }
 }
