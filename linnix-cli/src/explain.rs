@@ -50,13 +50,19 @@ pub struct IncidentView {
     pub recovery_time_ms: Option<i64>,
 }
 
-fn query_failed(status: reqwest::StatusCode, detail: Option<&str>) -> String {
+/// "<what> query failed: <status>[: <server message>]", the message
+/// stripped of terminal controls because it is printed as-is.
+pub(crate) fn query_failed(
+    what: &str,
+    status: reqwest::StatusCode,
+    detail: Option<&str>,
+) -> String {
     match detail {
         Some(msg) => format!(
-            "incident query failed: {status}: {}",
+            "{what} query failed: {status}: {}",
             strip_terminal_controls(msg)
         ),
-        None => format!("incident query failed: {status}"),
+        None => format!("{what} query failed: {status}"),
     }
 }
 
@@ -315,7 +321,7 @@ pub async fn run_explain(
         // status code would hide the one thing the operator can act on.
         let status = resp.status();
         let detail = crate::mcp::error_message(&resp.text().await.unwrap_or_default());
-        return Err(query_failed(status, detail.as_deref()).into());
+        return Err(query_failed("incident", status, detail.as_deref()).into());
     }
 
     let incident: IncidentView = resp.json().await?;
@@ -330,14 +336,14 @@ mod tests {
     #[test]
     fn query_failure_carries_the_server_message_without_terminal_controls() {
         let status = reqwest::StatusCode::UNPROCESSABLE_ENTITY;
-        let msg = query_failed(status, Some("upgrade the agent\x1b[2J\x1b[H"));
+        let msg = query_failed("incident", status, Some("upgrade the agent\x1b[2J\x1b[H"));
         assert!(
             msg.contains("422 Unprocessable Entity: upgrade the agent"),
             "{msg}"
         );
         assert!(!msg.contains('\x1b'), "{msg:?}");
         assert_eq!(
-            query_failed(status, None),
+            query_failed("incident", status, None),
             "incident query failed: 422 Unprocessable Entity"
         );
     }
