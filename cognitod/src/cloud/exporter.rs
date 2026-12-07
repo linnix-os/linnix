@@ -198,6 +198,18 @@ impl Exporter {
         Ok(exporter)
     }
 
+    /// Override retry backoff for deterministic tests and evals.
+    pub fn with_backoff(mut self, backoff: fn(u32) -> Duration) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Seal any buffered events to disk and run one drain pass immediately.
+    pub async fn flush(&mut self) {
+        self.seal_and_spool().await;
+        self.drain().await;
+    }
+
     /// One export iteration: pull, heartbeat, seal, drain.
     pub async fn tick(&mut self) {
         // Quality transitions seal the old batch immediately and open a new
