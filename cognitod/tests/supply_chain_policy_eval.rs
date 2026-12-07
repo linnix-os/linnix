@@ -98,10 +98,10 @@ fn release_and_docker_workflows_produce_sboms_and_scoped_provenance_attestations
     );
 
     let dockerignore = read(".dockerignore");
-    for secret_glob in ["*.pem", "*.key", ".ssh"] {
+    for excluded_pattern in ["*.pem", "*.key", ".ssh"] {
         assert!(
-            dockerignore.contains(secret_glob),
-            ".dockerignore must exclude {secret_glob}"
+            dockerignore.contains(excluded_pattern),
+            ".dockerignore must exclude {excluded_pattern}"
         );
     }
 }
