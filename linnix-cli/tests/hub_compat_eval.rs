@@ -401,3 +401,159 @@ async fn mcp_fleet_loss_warnings_distinguish_zero_unknown_and_fleet_summed_drops
         "measured zero across all three loss counters must not emit a warning: {text3}"
     );
 }
+
+#[tokio::test]
+async fn mcp_system_health_degrades_cleanly_when_fleet_hub_returns_501_on_system() {
+    let hub = MockServer::start_async().await;
+    let _status = hub
+        .mock_async(|when, then| {
+            when.method(GET).path("/status");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{
+                        "cpu_pct": 0.0,
+                        "rss_mb": 0,
+                        "events_per_sec": 0,
+                        "rb_overflows": 5,
+                        "rate_limited": 1,
+                        "offline": false,
+                        "fleet": {
+                            "nodes_reporting": 2,
+                            "nodes_retained": 3,
+                            "nodes_without_loss_counters": ["prod/node-old"],
+                            "export_dropped_total": 4,
+                            "export_buffered": 2
+                        }
+                    }"#,
+                );
+        })
+        .await;
+    let _system = hub
+        .mock_async(|when, then| {
+            when.method(GET).path("/system");
+            then.status(501)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"error":{"code":"not_on_hub","message":"/system describes one node's live processes; query that node's cognitod directly"}}"#,
+                );
+        })
+        .await;
+    let _readyz = hub
+        .mock_async(|when, then| {
+            when.method(GET).path("/readyz");
+            then.status(503)
+                .header("content-type", "application/json")
+                .body(
+                    r#"{"ready":false,"ebpf_attached":false,"transport":"fleet","reason":"fleet hub: 1 node(s) stopped reporting (prod/node-silent); 1 run without eBPF (prod/node-userspace)"}"#,
+                );
+        })
+        .await;
+
+    let mut mcp = McpHarness::spawn(&hub.base_url(), Some("lnx_reader_key"));
+
+    for detail in ["summary", "evidence", "raw"] {
+        let (is_err, text) = mcp.call_tool("linnix_system_health", json!({"detail": detail}));
+        assert!(
+            !is_err,
+            "detail={detail} must not fail on 501 /system: {text}"
+        );
+        assert!(
+            text.contains("prod/node-silent") && text.contains("prod/node-userspace"),
+            "detail={detail} must surface /readyz node warnings: {text}"
+        );
+        assert!(
+            text.contains("5 ring-buffer overflow") && text.contains("unknown queue-dropped"),
+            "detail={detail} must surface fleet event-loss warning: {text}"
+        );
+        assert!(
+            text.contains("2/3 retained node(s) reporting"),
+            "detail={detail} must report fleet node counts: {text}"
+        );
+        assert!(
+            text.contains("query that node's cognitod directly"),
+            "detail={detail} must pass through hub 501 explanation: {text}"
+        );
+        assert!(
+            !text.contains("Host: CPU 0.0%"),
+            "detail={detail} must never invent single-node host readings: {text}"
+        );
+        assert!(
+            !text.contains("offline mode"),
+            "detail={detail} must not emit single-node offline mode note: {text}"
+        );
+    }
+
+    let (_, evidence) = mcp.call_tool("linnix_system_health", json!({"detail": "evidence"}));
+    assert!(
+        evidence.contains("prod/node-old") && evidence.contains("4 dropped, 2 buffered"),
+        "evidence tier must include fleet export and unmeasured node details: {evidence}"
+    );
+
+    let (_, raw) = mcp.call_tool("linnix_system_health", json!({"detail": "raw"}));
+    assert!(
+        raw.contains("/readyz, as the daemon sent it:")
+            && raw.contains("/status, as the daemon sent it:")
+            && raw.contains("/system: 501 Not Implemented"),
+        "raw tier must include /readyz and /status JSON plus 501 /system note: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_system_health_still_fails_loudly_on_non_501_system_errors() {
+    let hub = MockServer::start_async().await;
+    let _status = hub
+        .mock_async(|when, then| {
+            when.method(GET).path("/status");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"cpu_pct":1.0,"rss_mb":32,"events_per_sec":10,"rb_overflows":0,"rate_limited":0,"listener_queue_drops":0,"offline":false}"#);
+        })
+        .await;
+    let _system = hub
+        .mock_async(|when, then| {
+            when.method(GET).path("/system");
+            then.status(500).body("internal failure");
+        })
+        .await;
+
+    let mut mcp = McpHarness::spawn(&hub.base_url(), None);
+    let (is_err, text) = mcp.call_tool("linnix_system_health", json!({}));
+    assert!(is_err, "500 on /system must still fail loudly: {text}");
+    assert!(text.contains("500"), "{text}");
+}
+
+#[test]
+fn mcp_detail_parameter_exposes_plain_string_enum_schema() {
+    let mut mcp = McpHarness::spawn("http://127.0.0.1:1", None);
+    let listed = mcp.request("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().expect("tools array");
+    let contention = tools
+        .iter()
+        .find(|t| t["name"] == "linnix_investigate_contention")
+        .expect("linnix_investigate_contention listed");
+    let schema = &contention["inputSchema"];
+    let detail_prop = &schema["properties"]["detail"];
+
+    // Resolve $ref into $defs if schemars placed Detail in $defs.
+    let resolved = if let Some(r) = detail_prop.get("$ref").and_then(|v| v.as_str()) {
+        let key = r.rsplit('/').next().unwrap();
+        &schema["$defs"][key]
+    } else {
+        detail_prop
+    };
+
+    assert_eq!(
+        resolved["type"], "string",
+        "Detail schema should be plain string enum: {resolved}"
+    );
+    assert_eq!(
+        resolved["enum"],
+        json!(["summary", "evidence", "raw"]),
+        "Detail schema should list exact enum values: {resolved}"
+    );
+    assert!(
+        resolved.get("oneOf").is_none(),
+        "Detail schema must not emit oneOf/const: {resolved}"
+    );
+}

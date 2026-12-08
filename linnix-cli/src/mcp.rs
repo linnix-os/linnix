@@ -32,22 +32,21 @@ use std::error::Error;
 use crate::explain::{self, IncidentView};
 use crate::investigate::{self, AttributionResponse, Investigation};
 
-/// How much of an answer the caller wants.
+/// How much of an answer the caller wants:
+/// - `summary`: one or two sentences (the conclusion and strongest number, for triage).
+/// - `evidence` (default): the compiled facts a caller should reason from.
+/// - `raw`: the daemon's own JSON, for a caller that intends to quote it.
 ///
-/// This is the context compiler in one argument. A large context window does
-/// not make it free to send an agent every process event on the box, so an
-/// answer starts as a sentence and the caller pays for evidence only once it
-/// has decided the answer matters.
+/// Keeping variant documentation on the enum rather than on individual unit
+/// variants lets `schemars` emit a standard string `enum` schema instead of
+/// `oneOf`/`const`, which tool-calling clients across providers handle cleanly
+/// on the first turn.
 #[derive(Deserialize, JsonSchema, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Detail {
-    /// One or two sentences: the conclusion and the strongest number behind
-    /// it. For triage, when the caller does not yet know if this host matters.
     Summary,
-    /// The compiled facts. The default, and what a caller should reason from.
     #[default]
     Evidence,
-    /// The daemon's own JSON, for a caller that intends to quote it.
     Raw,
 }
 
@@ -84,6 +83,7 @@ enum Verdict {
 struct FetchError {
     message: String,
     not_found: bool,
+    not_implemented: bool,
 }
 
 impl FetchError {
@@ -91,6 +91,7 @@ impl FetchError {
         Self {
             message,
             not_found: false,
+            not_implemented: false,
         }
     }
 }
@@ -188,6 +189,29 @@ struct Status {
     /// machine. Worth reporting first: it is the difference between "the host
     /// is quiet" and "we are not looking".
     offline: bool,
+    /// Present when `/status` is answered by a fleet hub rather than one node.
+    #[serde(default)]
+    fleet: Option<FleetSummary>,
+}
+
+/// Fleet-level node & export counters included by a hub's `/status` reply.
+#[derive(Deserialize, Debug)]
+struct FleetSummary {
+    nodes_reporting: u64,
+    nodes_retained: u64,
+    #[serde(default)]
+    nodes_without_loss_counters: Vec<String>,
+    #[serde(default)]
+    export_dropped_total: u64,
+    #[serde(default)]
+    export_buffered: u64,
+}
+
+/// Live `/system` metrics on a single node, or the hub's 501 explanation when
+/// connected to a fleet hub that only stores exported evidence.
+enum SystemState<'a> {
+    Available(&'a SystemSnapshot),
+    NotOnHub(&'a str),
 }
 
 /// The daemon's `/system` payload.
@@ -252,6 +276,20 @@ impl LinnixMcp {
                 return Err(FetchError {
                     message: format!("cognitod has no record at {path}"),
                     not_found: true,
+                    not_implemented: false,
+                });
+            }
+            reqwest::StatusCode::NOT_IMPLEMENTED => {
+                let status = resp.status();
+                let detail = error_message(&resp.text().await.unwrap_or_default());
+                let message = match detail {
+                    Some(msg) => format!("cognitod returned {status} for {path}: {msg}"),
+                    None => format!("cognitod returned {status} for {path}"),
+                };
+                return Err(FetchError {
+                    message,
+                    not_found: false,
+                    not_implemented: true,
                 });
             }
             // Only the two history routes are backed by the optional incident
@@ -401,15 +439,13 @@ impl LinnixMcp {
 
     #[tool(
         name = "linnix_system_health",
-        description = "Is this Linux host under resource pressure right now? Returns live CPU, \
-                       memory and PSI (pressure stall information) for the host cognitod runs \
-                       on, plus whether the daemon itself is healthy. PSI avg10 is the share of \
-                       the last ten seconds in which at least one task was stalled waiting on \
-                       that resource; it stays near zero on a busy but healthy host, which is \
-                       what plain utilisation cannot tell you. Warns first if cognitod's kernel \
-                       probes are not attached, since a daemon in that state still serves \
-                       plausible host readings while attributing nothing to any process. Call \
-                       this first when triaging a host you know nothing about."
+        description = "Is this Linux host or fleet under resource pressure and properly \
+                       instrumented right now? On a single node, returns live CPU, memory and \
+                       PSI (pressure stall information) plus daemon health. On a fleet hub \
+                       (where /system returns 501), returns fleet readiness, node reporting \
+                       counts, and lifetime kernel event-loss totals across nodes. Warns first \
+                       if kernel probes are not attached or nodes stopped reporting. Call this \
+                       first when triaging a host or fleet you know nothing about."
     )]
     async fn system_health(
         &self,
@@ -424,22 +460,31 @@ impl LinnixMcp {
             Ok(v) => v,
             Err(e) => return Ok(tool_error(e.message)),
         };
-        let system_json: serde_json::Value = match self.get("/system", &[]).await {
-            Ok(v) => v,
-            Err(e) => return Ok(tool_error(e.message)),
-        };
-
         let status: Status = match serde_json::from_value(status_json.clone()) {
             Ok(s) => s,
             Err(e) => return Ok(tool_error(format!("could not decode /status: {e}"))),
         };
-        let system: SystemSnapshot = match serde_json::from_value(system_json.clone()) {
-            Ok(s) => s,
-            Err(e) => return Ok(tool_error(format!("could not decode /system: {e}"))),
-        };
+
+        // A fleet hub answers `/status` and `/readyz` fleet-wide but returns
+        // 501 Not Implemented on `/system` because live per-host CPU/PSI lives
+        // on each node's cognitod. Degrade cleanly to fleet readiness + loss
+        // counters rather than failing the whole health check.
+        let system_fetch: Result<(serde_json::Value, SystemSnapshot), String> =
+            match self.get::<serde_json::Value>("/system", &[]).await {
+                Ok(v) => match serde_json::from_value::<SystemSnapshot>(v.clone()) {
+                    Ok(s) => Ok((v, s)),
+                    Err(e) => return Ok(tool_error(format!("could not decode /system: {e}"))),
+                },
+                Err(e) if e.not_implemented => Err(e.message),
+                Err(e) => return Ok(tool_error(e.message)),
+            };
 
         let readiness = self.readiness().await;
-        let mut out = render_health(&status, &system, &readiness, params.detail);
+        let state = match &system_fetch {
+            Ok((_, snap)) => SystemState::Available(snap),
+            Err(note) => SystemState::NotOnHub(note),
+        };
+        let mut out = render_health(&status, state, &readiness, params.detail);
         if params.detail == Detail::Raw {
             if let Some(body) = &readiness.body {
                 out.push_str("\n/readyz, as the daemon sent it:\n");
@@ -448,9 +493,16 @@ impl LinnixMcp {
             }
             out.push_str("\n/status, as the daemon sent it:\n");
             out.push_str(&pretty_json(&status_json));
-            out.push_str("\n\n/system, as the daemon sent it:\n");
-            out.push_str(&pretty_json(&system_json));
-            out.push('\n');
+            match &system_fetch {
+                Ok((system_json, _)) => {
+                    out.push_str("\n\n/system, as the daemon sent it:\n");
+                    out.push_str(&pretty_json(system_json));
+                    out.push('\n');
+                }
+                Err(_) => {
+                    out.push_str("\n\n/system: 501 Not Implemented (not served on a fleet hub)\n");
+                }
+            }
         }
         Ok(text(out))
     }
@@ -861,7 +913,7 @@ fn event_loss_note(status: &Status) -> String {
 
 fn render_health(
     status: &Status,
-    system: &SystemSnapshot,
+    system: SystemState<'_>,
     readiness: &Readiness,
     detail: Detail,
 ) -> String {
@@ -870,6 +922,53 @@ fn render_health(
     // gating it on rb_overflows alone silently dropped the rate_limited-only
     // case, at every tier including summary.
     let readiness_note = format!("{}{}", readiness_note(readiness), event_loss_note(status));
+
+    let queue_drops_str = status
+        .listener_queue_drops
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let system = match system {
+        SystemState::Available(s) => s,
+        SystemState::NotOnHub(note) => {
+            let headline = match &status.fleet {
+                Some(f) => format!(
+                    "Fleet hub: {}/{} retained node(s) reporting within the last 3m. Live \
+                     per-host CPU/memory/PSI (/system) is not served on a fleet hub: {}\n",
+                    f.nodes_reporting,
+                    f.nodes_retained,
+                    single_line(note)
+                ),
+                None => format!(
+                    "Fleet hub: live per-host CPU/memory/PSI (/system) is not served here: {}\n",
+                    single_line(note)
+                ),
+            };
+            if detail == Detail::Summary {
+                return format!("{readiness_note}{headline}");
+            }
+            let mut out = format!("{readiness_note}{headline}");
+            if let Some(f) = &status.fleet {
+                out.push_str(&format!(
+                    "Fleet export: {} dropped, {} buffered",
+                    f.export_dropped_total, f.export_buffered
+                ));
+                if !f.nodes_without_loss_counters.is_empty() {
+                    out.push_str(&format!(
+                        "; nodes without kernel loss counters: {}",
+                        f.nodes_without_loss_counters.join(", ")
+                    ));
+                }
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "Kernel event loss (lifetime totals across reporting nodes): {} ring-buffer \
+                 overflows, {} events rate-limited, {} events queue-dropped\n",
+                status.rb_overflows, status.rate_limited, queue_drops_str,
+            ));
+            return out;
+        }
+    };
 
     // `/status.offline` is `runtime.offline`, which gates *outbound* sinks —
     // it is what stops telemetry leaving the host. It says nothing about
@@ -912,10 +1011,6 @@ fn render_health(
          forward progress): memory {:.1}%, io {:.1}%\n",
         system.psi_memory_full_avg10, system.psi_io_full_avg10
     ));
-    let queue_drops_str = status
-        .listener_queue_drops
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
     out.push_str(&format!(
         "Daemon: {:.1}% CPU, {} MB RSS, {} events/s, {} ring-buffer overflows, \
          {} events rate-limited, {} events queue-dropped, offline={}\n",
