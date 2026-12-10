@@ -35,6 +35,11 @@
 //!   speaks K8s offender/victim pairs — inventing fake pods for systemd units
 //!   would violate the evidence labeling above.
 //!
+//! Configured `[attribution] cgroup_roots` are `PsiMonitor`'s too: it pairs
+//! the agentd leaves under them every second. They are pruned like
+//! `kubepods`, and their ancestors are always excluded, since those
+//! aggregates would report the leaves' stalls a second time.
+//!
 //! Two hierarchy rules keep Kubernetes hosts clean:
 //!
 //! * `kubepods` subtrees are pruned from the directory walk before descending
@@ -245,11 +250,16 @@ fn is_kubepods_path(path: &Path) -> bool {
 /// counters are hierarchical, so e.g. the root `/` sample includes stalls
 /// from every pod underneath it. Reporting that aggregate here would
 /// double-count what `PsiMonitor` already attributes per pod.
+///
+/// `owned_roots` (relative to `root`) are pruned the same way, and their
+/// ancestors are always excluded: `PsiMonitor` pairs the leaves under them.
 fn find_cgroup_dirs(
     root: &Path,
     max_depth: usize,
     exclude_kubepods_ancestors: bool,
+    owned_roots: &[String],
 ) -> Vec<(String, PathBuf)> {
+    let owned: Vec<PathBuf> = owned_roots.iter().map(|r| root.join(r)).collect();
     // Kubepods roots pruned from the walk, recorded so their ancestors can be
     // excluded below without a second walk.
     let mut kubepods_roots: Vec<PathBuf> = Vec::new();
@@ -264,7 +274,7 @@ fn find_cgroup_dirs(
                 kubepods_roots.push(e.path().to_path_buf());
                 return false;
             }
-            true
+            !owned.iter().any(|o| o == e.path())
         })
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_dir())
@@ -283,6 +293,7 @@ fn find_cgroup_dirs(
     if exclude_kubepods_ancestors {
         dirs.retain(|(_, abs)| !kubepods_roots.iter().any(|k| k.starts_with(abs)));
     }
+    dirs.retain(|(_, abs)| !owned.iter().any(|o| o.starts_with(abs)));
     dirs
 }
 
@@ -358,6 +369,8 @@ pub struct CgroupPressureMonitor {
     /// the root cgroup) are then excluded from this monitor's scan so the
     /// same stall isn't reported twice.
     exclude_kubepods_ancestors: bool,
+    /// `[attribution] cgroup_roots`: `PsiMonitor` owns these subtrees.
+    owned_roots: Vec<String>,
     /// When each cgroup+verdict was last warned about. Keyed per
     /// cgroup+verdict rather than per cgroup, mirroring
     /// `AttributionSink::claim_report_slot`: a cgroup flipping verdicts
@@ -380,6 +393,7 @@ impl CgroupPressureMonitor {
             max_iterations: None,
             warn_cooldown: DEFAULT_WARN_COOLDOWN,
             exclude_kubepods_ancestors: false,
+            owned_roots: Vec::new(),
             last_warned: HashMap::new(),
             incident_store: None,
         }
@@ -416,6 +430,14 @@ impl CgroupPressureMonitor {
     /// root cgroup) instead of reporting the same stall twice.
     pub fn with_kubernetes(mut self, exists: bool) -> Self {
         self.exclude_kubepods_ancestors = exists;
+        self
+    }
+
+    /// The configured `[attribution] cgroup_roots`, which `PsiMonitor` pairs.
+    /// Their subtrees are skipped, and so are their ancestors, whose
+    /// hierarchical counters include the leaves' stalls.
+    pub fn with_owned_roots(mut self, roots: Vec<String>) -> Self {
+        self.owned_roots = roots;
         self
     }
 
@@ -475,7 +497,12 @@ impl CgroupPressureMonitor {
     /// baseline and returns an empty vec — deltas need two samples.
     pub fn tick(&mut self) -> Vec<CgroupStall> {
         let now = Instant::now();
-        let dirs = find_cgroup_dirs(&self.root, self.max_depth, self.exclude_kubepods_ancestors);
+        let dirs = find_cgroup_dirs(
+            &self.root,
+            self.max_depth,
+            self.exclude_kubepods_ancestors,
+            &self.owned_roots,
+        );
         debug!("[cgroup-pressure] scanning {} cgroups", dirs.len());
 
         let mut stalls = Vec::new();
@@ -808,9 +835,46 @@ mod tests {
     }
 
     #[test]
+    fn skips_configured_roots_and_their_ancestors() {
+        let tmp = fixture_tree();
+        let root = tmp.path();
+        let leaf = root.join("agentos.slice/sandboxes/agentd-exe_".to_string() + &"a".repeat(32));
+        fs::create_dir_all(&leaf).unwrap();
+        for dir in [
+            root.join("agentos.slice"),
+            root.join("agentos.slice/sandboxes"),
+            leaf,
+        ] {
+            write_cgroup(&dir, 5_000_000, 0, 0, 0, 0, 0, 0);
+        }
+        let names = |owned: &[String]| -> Vec<String> {
+            find_cgroup_dirs(root, 5, false, owned)
+                .into_iter()
+                .map(|(r, _)| r)
+                .collect()
+        };
+        let all = names(&[]);
+        assert!(all.iter().any(|n| n.contains("agentd-exe_")), "{all:?}");
+
+        let rest = names(&["agentos.slice/sandboxes".to_string()]);
+        assert!(
+            !rest.iter().any(|n| n.starts_with("agentos.slice")),
+            "the root, its leaves and its parent belong to PsiMonitor: {rest:?}"
+        );
+        assert!(
+            !rest.contains(&"/".to_string()),
+            "the host root aggregates the leaves' stall: {rest:?}"
+        );
+        assert!(
+            rest.contains(&"system.slice/nginx.service".to_string()),
+            "{rest:?}"
+        );
+    }
+
+    #[test]
     fn skips_kubepods_and_reads_totals() {
         let tmp = fixture_tree();
-        let dirs = find_cgroup_dirs(tmp.path(), 5, false);
+        let dirs = find_cgroup_dirs(tmp.path(), 5, false, &[]);
         let names: Vec<_> = dirs.iter().map(|(r, _)| r.as_str()).collect();
         assert!(names.contains(&"/"), "root cgroup missing: {names:?}");
         assert!(

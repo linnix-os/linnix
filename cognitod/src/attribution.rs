@@ -73,15 +73,42 @@ pub fn classify_blame_reason(
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VictimRef {
+    /// Empty, and omitted, for a victim on a configured cgroup root.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pod: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub namespace: String,
+    /// `root/name` for a victim on a configured cgroup root. Omitted for a
+    /// pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OffenderRef {
+    /// Empty, and omitted, for an offender on a configured cgroup root.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pod: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub namespace: String,
+    /// `root/name`, or `host` for every offender outside the configured
+    /// roots. Omitted for a pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<String>,
     pub reason: InsightReason,
+}
+
+/// One side of an attribution for logs and keys: `namespace/pod`, or the
+/// workload's label.
+fn side_label(
+    workload: &Option<crate::workload::WorkloadIdentity>,
+    namespace: &str,
+    pod: &str,
+) -> String {
+    match workload {
+        Some(w) => w.label(),
+        None => format!("{namespace}/{pod}"),
+    }
 }
 
 /// One machine-readable stall attribution, serialised as a single JSON line.
@@ -116,10 +143,12 @@ impl AttributionEvent {
             victim: VictimRef {
                 pod: attr.victim_pod.clone(),
                 namespace: attr.victim_namespace.clone(),
+                workload: attr.victim_workload.as_ref().map(|w| w.label()),
             },
             offender: OffenderRef {
                 pod: attr.offender_pod.clone(),
                 namespace: attr.offender_namespace.clone(),
+                workload: attr.offender_workload.as_ref().map(|w| w.label()),
                 reason: classify_blame_reason(
                     attr.cpu_share,
                     attr.fork_count,
@@ -130,13 +159,24 @@ impl AttributionEvent {
     }
 
     fn alert_message(&self) -> String {
+        let side = |workload: &Option<String>, namespace: &str, pod: &str| {
+            workload
+                .clone()
+                .unwrap_or_else(|| format!("{namespace}/{pod}"))
+        };
         format!(
-            "{}/{} stalled {}ms attributed to {}/{} ({})",
-            self.victim.namespace,
-            self.victim.pod,
+            "{} stalled {}ms attributed to {} ({})",
+            side(
+                &self.victim.workload,
+                &self.victim.namespace,
+                &self.victim.pod
+            ),
             self.stall_ms,
-            self.offender.namespace,
-            self.offender.pod,
+            side(
+                &self.offender.workload,
+                &self.offender.namespace,
+                &self.offender.pod
+            ),
             self.offender.reason.as_str()
         )
     }
@@ -354,6 +394,13 @@ impl BlameMetrics {
         if attr.attributed_stall_us == 0 {
             return;
         }
+        // Pod pairs only. Every execution on a configured root is a new leaf,
+        // so a label per leaf would grow without bound, and the series would
+        // be evicted before anyone could `rate()` it. Workload attributions
+        // are stored and exported instead.
+        if attr.victim_workload.is_some() || attr.offender_workload.is_some() {
+            return;
+        }
         let key = format!(
             "offender_pod=\"{}\",offender_namespace=\"{}\",victim_pod=\"{}\",victim_namespace=\"{}\"",
             escape_label(&attr.offender_pod),
@@ -527,8 +574,17 @@ impl AttributionSink {
         }
 
         let key = format!(
-            "{}/{}->{}/{}",
-            attr.offender_namespace, attr.offender_pod, attr.victim_namespace, attr.victim_pod
+            "{}->{}",
+            side_label(
+                &attr.offender_workload,
+                &attr.offender_namespace,
+                &attr.offender_pod
+            ),
+            side_label(
+                &attr.victim_workload,
+                &attr.victim_namespace,
+                &attr.victim_pod
+            )
         );
         let now = Instant::now();
 

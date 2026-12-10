@@ -1031,15 +1031,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Start PSI monitor (after incident store is ready)
-    if let Some(ctx) = &k8s_context {
+    // Start PSI monitor (after incident store is ready). It pairs pods when
+    // there is a Kubernetes context, and agentd leaves on any configured
+    // `[attribution] cgroup_roots`, with or without one.
+    if k8s_context.is_some() || !config.attribution.cgroup_roots.is_empty() {
+        let host = k8s_context
+            .as_ref()
+            .map(|ctx| ctx.node_name.clone())
+            .unwrap_or_else(|| "unknown".to_string());
         let sink = Arc::new(
             cognitod::attribution::AttributionSink::new(
                 blame_metrics.clone(),
                 alert_tx
                     .clone()
                     .map(|tx| cognitod::attribution::AlertOutput::new(tx, Arc::clone(&metrics))),
-                ctx.node_name.clone(),
+                host,
             )
             .with_threshold_us(config.psi.attribution_threshold_ms.saturating_mul(1_000))
             .with_cooldown(std::time::Duration::from_secs(
@@ -1047,12 +1053,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )),
         );
         let psi_monitor = cognitod::collectors::psi::PsiMonitor::new(
-            ctx.clone(),
+            k8s_context.clone(),
             context.clone(),
             incident_store.clone(),
             config.psi.sustained_pressure_seconds,
             sink,
         )
+        .with_workload_roots(config.attribution.cgroup_roots.clone())
         .with_episode_capture(config.episode_capture.clone());
         tokio::spawn(async move {
             psi_monitor.run().await;
@@ -1072,6 +1079,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // hierarchical counters include kubepods stalls, so the same stall
         // isn't reported twice.
         .with_kubernetes(k8s_context.is_some())
+        // PsiMonitor pairs the agentd leaves under configured roots.
+        .with_owned_roots(config.attribution.cgroup_roots.clone())
         // Stall findings become queryable incidents for the API and MCP
         // tools, not just log lines.
         .with_incident_store(incident_store.clone());

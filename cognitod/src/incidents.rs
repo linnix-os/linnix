@@ -110,7 +110,11 @@ fn workload_from_row(
     let kind: Option<String> = row.get(format!("{side}_workload_kind").as_str());
     let root: Option<String> = row.get(format!("{side}_workload_root").as_str());
     let name: Option<String> = row.get(format!("{side}_workload_name").as_str());
-    crate::workload::WorkloadIdentity::from_columns(kind.as_deref()?, root.as_deref(), name.as_deref())
+    crate::workload::WorkloadIdentity::from_columns(
+        kind.as_deref()?,
+        root.as_deref(),
+        name.as_deref(),
+    )
 }
 
 /// `namespace/pod`, or the workload's label, for logs.
@@ -492,7 +496,11 @@ impl IncidentStore {
         .bind(victim_workload.is_none().then_some(&attr.victim_pod))
         .bind(victim_workload.is_none().then_some(&attr.victim_namespace))
         .bind(offender_workload.is_none().then_some(&attr.offender_pod))
-        .bind(offender_workload.is_none().then_some(&attr.offender_namespace))
+        .bind(
+            offender_workload
+                .is_none()
+                .then_some(&attr.offender_namespace),
+        )
         .bind(attr.stall_us as i64)
         .bind(attr.blame_score)
         .bind(attr.timestamp as i64)
@@ -514,8 +522,16 @@ impl IncidentStore {
         debug!(
             "Inserted stall attribution #{}: {} blamed {} (score={:.2})",
             id,
-            side_label(&attr.victim_workload, &attr.victim_namespace, &attr.victim_pod),
-            side_label(&attr.offender_workload, &attr.offender_namespace, &attr.offender_pod),
+            side_label(
+                &attr.victim_workload,
+                &attr.victim_namespace,
+                &attr.victim_pod
+            ),
+            side_label(
+                &attr.offender_workload,
+                &attr.offender_namespace,
+                &attr.offender_pod
+            ),
             attr.blame_score
         );
         Ok(id)
@@ -964,7 +980,9 @@ impl IncidentStore {
                 victim_workload: workload_from_row(&r, "victim"),
                 offender_workload: workload_from_row(&r, "offender"),
                 attribution: StallAttribution {
-                    offender_pod: r.get::<Option<String>, _>("offender_pod").unwrap_or_default(),
+                    offender_pod: r
+                        .get::<Option<String>, _>("offender_pod")
+                        .unwrap_or_default(),
                     offender_namespace: r
                         .get::<Option<String>, _>("offender_namespace")
                         .unwrap_or_default(),

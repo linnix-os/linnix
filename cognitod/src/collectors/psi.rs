@@ -498,7 +498,11 @@ pub fn short_job_score(short_job_count: u64) -> f64 {
 }
 
 pub struct PsiMonitor {
-    k8s_ctx: Arc<K8sContext>,
+    /// `None` on a host without Kubernetes, where only the configured
+    /// `workload_roots` are paired.
+    k8s_ctx: Option<Arc<K8sContext>>,
+    /// `[attribution] cgroup_roots`, normalized. Empty pairs pods only.
+    workload_roots: Vec<String>,
     context: Arc<ContextStore>,
     incident_store: Option<Arc<crate::incidents::IncidentStore>>,
     sink: Arc<AttributionSink>,
@@ -576,7 +580,7 @@ struct PodPsiDelta {
 
 impl PsiMonitor {
     pub fn new(
-        k8s_ctx: Arc<K8sContext>,
+        k8s_ctx: Option<Arc<K8sContext>>,
         context: Arc<ContextStore>,
         incident_store: Option<Arc<crate::incidents::IncidentStore>>,
         sustained_pressure_seconds: u64,
@@ -584,6 +588,7 @@ impl PsiMonitor {
     ) -> Self {
         Self {
             k8s_ctx,
+            workload_roots: Vec::new(),
             context,
             incident_store,
             sink,
@@ -624,6 +629,13 @@ impl PsiMonitor {
         self
     }
 
+    /// Pairs stalls on agentd leaves under these cgroup roots (relative to
+    /// the cgroup mount, already normalized), with or without Kubernetes.
+    pub fn with_workload_roots(mut self, roots: Vec<String>) -> Self {
+        self.workload_roots = roots;
+        self
+    }
+
     /// Bounds the scan loop so it terminates. Only useful for tests.
     pub fn with_max_iterations(mut self, iterations: u64) -> Self {
         self.max_iterations = Some(iterations);
@@ -634,16 +646,37 @@ impl PsiMonitor {
         info!("[psi] starting PSI monitor");
         let base_path = self.cgroup_root.clone();
         let mut iterations = 0u64;
+        let mut workload_scanner = (!self.workload_roots.is_empty()).then(|| {
+            info!(
+                "[psi] pairing on cgroup roots: {}",
+                self.workload_roots.join(", ")
+            );
+            super::workload_psi::WorkloadScanner::new(
+                base_path.clone(),
+                self.workload_roots.clone(),
+                STALL_THRESHOLD_US,
+                self.sustained_pressure_duration,
+            )
+        });
 
         loop {
-            let psi_files = find_psi_files(&base_path);
+            // The kubepods walk is unbounded and finds nothing to resolve
+            // without a Kubernetes context.
+            let psi_files = if self.k8s_ctx.is_some() {
+                find_psi_files(&base_path)
+            } else {
+                Vec::new()
+            };
             debug!("[psi] scanning {} cgroups", psi_files.len());
 
             let mut pod_deltas: HashMap<String, PodPsiDelta> = HashMap::new();
 
             for path in psi_files {
                 if let Some(container_id) = extract_container_id(&path)
-                    && let Some(meta) = self.k8s_ctx.get_metadata(&container_id)
+                    && let Some(meta) = self
+                        .k8s_ctx
+                        .as_ref()
+                        .and_then(|k8s| k8s.get_metadata(&container_id))
                     && let Ok(content) = std::fs::read_to_string(&path)
                     && let Ok(snapshot) = parse_psi_file(&content)
                 {
@@ -1081,6 +1114,10 @@ impl PsiMonitor {
                 }
             }
 
+            if let Some(scanner) = workload_scanner.as_mut() {
+                self.pair_workloads(scanner).await;
+            }
+
             // Update offender-candidate onset bookkeeping. Gated on some pod
             // already being tracked for sustained pressure so a quiet node
             // never pays the cost of walking the live process map -- see the
@@ -1134,6 +1171,79 @@ impl PsiMonitor {
         }
     }
 
+    /// One tick of pairing on the configured roots: every leaf whose stall
+    /// is sustained becomes a stall event, scored against the busiest
+    /// processes on the host, each credited to its leaf or host cgroup.
+    ///
+    /// Episode capture stays on the pod path; its replay format names pods.
+    async fn pair_workloads(&self, scanner: &mut super::workload_psi::WorkloadScanner) {
+        use super::workload_psi::{
+            WorkloadStall, calculate_workload_attributions, classify_cgroup, parse_proc_cgroup,
+        };
+
+        let fired = scanner.scan(Instant::now());
+        if fired.is_empty() {
+            return;
+        }
+
+        // Read once per tick and shared by every leaf that fired.
+        let consumers: Vec<_> = self
+            .context
+            .top_cpu_pids_systemwide(SYSTEM_SCAN_TOP_N)
+            .into_iter()
+            .filter_map(|(pid, cpu)| {
+                let content = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+                let path = parse_proc_cgroup(&content)?;
+                Some((classify_cgroup(&path, scanner.roots()), cpu))
+            })
+            .collect();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        for stall in fired {
+            let attributions = calculate_workload_attributions(&WorkloadStall {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                victim: stall.victim.clone(),
+                stall_us: stall.stall_us,
+                consumers: consumers.clone(),
+                // ContextStore counts forks and short jobs by pod only; on
+                // this path blame is CPU share alone (contract I9).
+                fork_counts: HashMap::new(),
+                short_job_counts: HashMap::new(),
+                timestamp,
+            });
+            info!(
+                "[psi] StallEvent: {} stalled {}us with {} offender row(s)",
+                stall.victim.label(),
+                stall.stall_us,
+                attributions.len()
+            );
+            for (i, attr) in attributions.iter().take(3).enumerate() {
+                if let Some(offender) = &attr.offender_workload {
+                    info!(
+                        "[psi]   blame {}: {} score={:.3} (cpu={:.2})",
+                        i + 1,
+                        offender.label(),
+                        attr.blame_score,
+                        attr.cpu_share
+                    );
+                }
+            }
+
+            self.sink.emit(&attributions);
+
+            if let Some(store) = &self.incident_store {
+                for attr in &attributions {
+                    if let Err(e) = store.insert_stall_attribution(attr).await {
+                        warn!("[psi] Failed to persist attribution: {}", e);
+                    }
+                }
+            }
+        }
+    }
+
     fn get_concurrent_cpu_consumers(&self) -> Vec<CpuConsumer> {
         let mut consumers: Vec<CpuConsumer> = Vec::new();
         let mut seen_pids = std::collections::HashSet::new();
@@ -1165,7 +1275,11 @@ impl PsiMonitor {
             if seen_pids.contains(&pid) {
                 continue;
             }
-            if let Some(meta) = self.k8s_ctx.get_metadata_for_pid(pid) {
+            if let Some(meta) = self
+                .k8s_ctx
+                .as_ref()
+                .and_then(|k8s| k8s.get_metadata_for_pid(pid))
+            {
                 seen_pids.insert(pid);
                 consumers.push(CpuConsumer {
                     pod: meta.pod_name.clone(),

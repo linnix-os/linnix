@@ -485,8 +485,12 @@ mod tests {
         write_leaf(tmp.path(), "agentos", &a, 0);
         write_leaf(tmp.path(), "agentos", "agentd.service", 0);
         write_leaf(tmp.path(), &format!("agentos/{a}"), &a, 0); // nested
-        std::fs::write(tmp.path().join("agentos/agentd-del_".to_string() + &"b".repeat(32)), "")
-            .unwrap(); // a file, not a cgroup
+        std::fs::write(
+            tmp.path()
+                .join("agentos/agentd-del_".to_string() + &"b".repeat(32)),
+            "",
+        )
+        .unwrap(); // a file, not a cgroup
         let found = find_workload_leaves(tmp.path(), &["agentos".into(), "missing".into()]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, leaf('a'));
