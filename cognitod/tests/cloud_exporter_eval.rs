@@ -556,6 +556,8 @@ async fn stall_attributions_export_at_workload_level_with_restart_safe_watermark
 
     store
         .insert_stall_attribution(&BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: "stall-evt-1".to_string(),
             victim_pod: "payment-api".to_string(),
             victim_namespace: "prod".to_string(),

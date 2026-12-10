@@ -1344,6 +1344,8 @@ mod tests {
 
     fn sample_attribution(event: &str, offender: &str) -> crate::collectors::psi::BlameAttribution {
         crate::collectors::psi::BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: event.to_string(),
             victim_pod: "payment-api".to_string(),
             victim_namespace: "payments".to_string(),

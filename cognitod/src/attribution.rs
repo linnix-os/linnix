@@ -624,6 +624,8 @@ mod tests {
 
     fn attribution(offender: &str, attributed_us: u64) -> BlameAttribution {
         BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: "evt-test".to_string(),
             victim_pod: "payment-api".to_string(),
             victim_namespace: "prod".to_string(),

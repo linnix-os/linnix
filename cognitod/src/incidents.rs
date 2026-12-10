@@ -1335,6 +1335,8 @@ mod tests {
         for i in 0..3u64 {
             store
                 .insert_stall_attribution(&crate::collectors::psi::BlameAttribution {
+                    victim_workload: None,
+                    offender_workload: None,
                     event_id: format!("evt-{i}"),
                     victim_pod: "v".to_string(),
                     victim_namespace: "ns".to_string(),
@@ -1487,6 +1489,8 @@ mod tests {
 
     fn blame(offender: &str, ts: u64) -> crate::collectors::psi::BlameAttribution {
         crate::collectors::psi::BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: format!("evt-{offender}"),
             victim_pod: "v".to_string(),
             victim_namespace: "ns".to_string(),

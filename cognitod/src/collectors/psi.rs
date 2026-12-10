@@ -102,10 +102,21 @@ pub struct BlameAttribution {
     /// one event shares it, which is what lets a consumer group the rows of an
     /// event without inferring it from `(timestamp, stall_us)`.
     pub event_id: String,
+    /// The victim's Kubernetes identity. Empty when `victim_workload` is set:
+    /// the two are exclusive, and storage and export read the workload then.
     pub victim_pod: String,
     pub victim_namespace: String,
+    /// The offender's Kubernetes identity. Empty when `offender_workload` is
+    /// set.
     pub offender_pod: String,
     pub offender_namespace: String,
+    /// Set for an attribution on a configured cgroup root: the victim is
+    /// always a `cgroup` workload. `None` for a Kubernetes attribution.
+    pub victim_workload: Option<crate::workload::WorkloadIdentity>,
+    /// Set for an attribution on a configured cgroup root: a `cgroup`
+    /// workload, or `host` for the folded row of every offender outside the
+    /// configured roots. `None` for a Kubernetes attribution.
+    pub offender_workload: Option<crate::workload::WorkloadIdentity>,
     pub blame_score: f64,
     /// The victim's total stall for this window. Identical across every
     /// attribution for the same event, so summing it double-counts.
@@ -1256,6 +1267,8 @@ pub fn calculate_blame_attributions(event: &StallEvent) -> Vec<BlameAttribution>
 
             if blame_score > 0.0 {
                 attributions.push(BlameAttribution {
+                    victim_workload: None,
+                    offender_workload: None,
                     event_id: event.event_id.clone(),
                     victim_pod: event.victim_pod.clone(),
                     victim_namespace: event.victim_namespace.clone(),

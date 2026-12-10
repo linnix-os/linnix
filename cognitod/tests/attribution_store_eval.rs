@@ -12,6 +12,8 @@ use sqlx::{Row, sqlite::SqlitePoolOptions};
 
 fn attribution(offender: &str, blame: f64, attributed_us: u64) -> BlameAttribution {
     BlameAttribution {
+        victim_workload: None,
+        offender_workload: None,
         event_id: format!("evt-{offender}"),
         victim_pod: "payment-api".to_string(),
         victim_namespace: "prod".to_string(),
