@@ -1,0 +1,60 @@
+-- Migration 008: workload identities on stall_attributions.
+--
+-- Each side of an attribution becomes exactly one identity: a Kubernetes
+-- pod and namespace (as before), or a workload, either `cgroup` with a
+-- configured root and leaf name, or `host`, the unnamed row that offenders
+-- outside the configured roots fold into (offender only). This is the
+-- `workload` identity that export schema 1.1.0 adds for configured cgroup
+-- roots. It ships before any cognitod release that sends schema 1.1.0.
+--
+-- NOT executed by a migration runner: like 004-007, this file documents the
+-- change. The work happens in cognitod/src/incidents.rs on daemon startup:
+-- `stall_attributions_ddl` is the table's current shape, and
+-- `rebuild_stall_attributions_for_workloads` upgrades an existing table.
+--
+-- SQLite's ALTER TABLE cannot drop NOT NULL from the pod columns or add a
+-- table CHECK, so an existing table is rebuilt in one transaction:
+--
+--   BEGIN;
+--   CREATE TABLE stall_attributions_new (... the shape below ...);
+--   INSERT INTO stall_attributions_new (<every legacy column, id included>)
+--     SELECT <the same columns> FROM stall_attributions;
+--   DROP TABLE stall_attributions;
+--   ALTER TABLE stall_attributions_new RENAME TO stall_attributions;
+--   -- Keep max(old sqlite_sequence.seq, MAX(id)). The old sequence can run
+--   -- ahead of MAX(id), and the cloud exporter's attribution_watermark may
+--   -- already cover those ids, so a reused id would never be exported.
+--   COMMIT;
+--   -- then recreate idx_victim_time, idx_offender_time,
+--   -- idx_timestamp_attr and idx_attr_event.
+--
+-- The new columns and constraints. The CHECKs use IS, not =: a CHECK that
+-- evaluates to NULL passes, and `kind = 'cgroup'` is NULL when kind is.
+--
+--   victim_pod, victim_namespace, offender_pod, offender_namespace  -- now nullable
+--   victim_workload_kind TEXT, victim_workload_root TEXT, victim_workload_name TEXT,
+--   offender_workload_kind TEXT, offender_workload_root TEXT, offender_workload_name TEXT,
+--   CONSTRAINT victim_identity CHECK (
+--       (victim_pod IS NOT NULL AND victim_namespace IS NOT NULL
+--        AND victim_workload_kind IS NULL
+--        AND victim_workload_root IS NULL AND victim_workload_name IS NULL)
+--       OR
+--       (victim_pod IS NULL AND victim_namespace IS NULL
+--        AND victim_workload_kind IS 'cgroup'
+--        AND victim_workload_root IS NOT NULL AND victim_workload_name IS NOT NULL)),
+--   CONSTRAINT offender_identity CHECK (
+--       (offender_pod IS NOT NULL AND offender_namespace IS NOT NULL
+--        AND offender_workload_kind IS NULL
+--        AND offender_workload_root IS NULL AND offender_workload_name IS NULL)
+--       OR
+--       (offender_pod IS NULL AND offender_namespace IS NULL
+--        AND offender_workload_kind IS 'cgroup'
+--        AND offender_workload_root IS NOT NULL AND offender_workload_name IS NOT NULL)
+--       OR
+--       (offender_pod IS NULL AND offender_namespace IS NULL
+--        AND offender_workload_kind IS 'host'
+--        AND offender_workload_root IS NULL AND offender_workload_name IS NULL))
+--
+-- /attribution (query_attributions_filtered) serves pod offenders only, as
+-- the hub's GET /attribution does: its response shape has no field for a
+-- workload offender.

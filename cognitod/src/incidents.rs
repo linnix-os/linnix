@@ -219,48 +219,35 @@ impl IncidentStore {
                 user_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_feedback_insight_id ON feedback(insight_id);
-            CREATE TABLE IF NOT EXISTS stall_attributions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                victim_pod TEXT NOT NULL,
-                victim_namespace TEXT NOT NULL,
-                offender_pod TEXT NOT NULL,
-                offender_namespace TEXT NOT NULL,
-                stall_us INTEGER NOT NULL,
-                blame_score REAL NOT NULL,
-                timestamp INTEGER NOT NULL,
-                cpu_share REAL DEFAULT 0.0,
-                fork_count INTEGER DEFAULT 0,
-                short_job_count INTEGER DEFAULT 0,
-                -- This offender's share of stall_us. Nullable rather than
-                -- defaulted: a row written before this column existed has an
-                -- unknown share, and zero would claim the offender caused no
-                -- stall at all.
-                attributed_stall_us INTEGER,
-                -- The stall event this row belongs to. Nullable for the same
-                -- reason: rows written before the PSI monitor emitted an id
-                -- genuinely have none, and any default would group unrelated
-                -- events together — inventing exactly the collapse the id was
-                -- added to prevent.
-                event_id TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_victim_time ON stall_attributions(victim_pod, victim_namespace, timestamp);
-            CREATE INDEX IF NOT EXISTS idx_offender_time ON stall_attributions(offender_pod, offender_namespace, timestamp);
-            CREATE INDEX IF NOT EXISTS idx_timestamp_attr ON stall_attributions(timestamp);
             "#,
         )
         .execute(&pool)
         .await?;
 
-        apply_required_column_migrations(&pool).await?;
-        remap_legacy_feedback_labels(&pool).await?;
-
-        // No backfill: an id cannot be reconstructed for rows written before
-        // the monitor emitted one, and grouping them by `(timestamp, stall_us)`
-        // to synthesise one would bake today's ambiguity into permanent data.
-        // They stay NULL and consumers keep the existing fallback.
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_attr_event ON stall_attributions(event_id)")
+        sqlx::query(&stall_attributions_ddl("stall_attributions"))
             .execute(&pool)
             .await?;
+
+        apply_required_column_migrations(&pool).await?;
+        remap_legacy_feedback_labels(&pool).await?;
+        rebuild_stall_attributions_for_workloads(&pool).await?;
+
+        // After the rebuild, which drops the old table's indexes with it.
+        // No backfill for event_id: an id cannot be reconstructed for rows
+        // written before the monitor emitted one, and grouping them by
+        // `(timestamp, stall_us)` to synthesise one would bake today's
+        // ambiguity into permanent data. They stay NULL and consumers keep
+        // the existing fallback.
+        sqlx::query(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_victim_time ON stall_attributions(victim_pod, victim_namespace, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_offender_time ON stall_attributions(offender_pod, offender_namespace, timestamp);
+            CREATE INDEX IF NOT EXISTS idx_timestamp_attr ON stall_attributions(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_attr_event ON stall_attributions(event_id);
+            "#,
+        )
+        .execute(&pool)
+        .await?;
 
         // Rows written before the column existed stored only the victim's
         // total stall, repeated against every offender. The share each was
@@ -584,6 +571,9 @@ impl IncidentStore {
                    event_id
             FROM stall_attributions
             WHERE victim_pod = ? AND victim_namespace = ? AND timestamp >= ? AND timestamp <= ?
+                  -- Pod offenders only: a workload offender has no field in
+                  -- this shape. Matches the hub's GET /attribution.
+                  AND offender_pod IS NOT NULL AND offender_namespace IS NOT NULL
                   AND id <= ?
                   -- Bound twice rather than numbered: `?5` would silently
                   -- refer to the watermark, since the unnumbered binds above
@@ -1018,6 +1008,152 @@ async fn apply_required_column_migrations(pool: &SqlitePool) -> Result<(), sqlx:
     Ok(())
 }
 
+/// `CREATE TABLE IF NOT EXISTS {name}` for `stall_attributions` in its
+/// current shape: used for a fresh database and as the target of
+/// [`rebuild_stall_attributions_for_workloads`].
+///
+/// Each side of an attribution is exactly one identity: a Kubernetes pod and
+/// namespace, or a workload (the `workload` identity that schema 1.1.0 adds
+/// for configured cgroup roots), either `cgroup` with a configured root and leaf name or
+/// `host`, the unnamed row that offenders outside the configured roots fold
+/// into (offender only). Pod columns are never overloaded with workload
+/// names. The CHECKs use `IS`, not `=`: SQLite, like Postgres, lets a CHECK
+/// that evaluates to NULL pass, and `kind = 'cgroup'` is NULL when kind is.
+fn stall_attributions_ddl(name: &str) -> String {
+    format!(
+        r#"
+        CREATE TABLE IF NOT EXISTS {name} (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            victim_pod TEXT,
+            victim_namespace TEXT,
+            offender_pod TEXT,
+            offender_namespace TEXT,
+            stall_us INTEGER NOT NULL,
+            blame_score REAL NOT NULL,
+            timestamp INTEGER NOT NULL,
+            cpu_share REAL DEFAULT 0.0,
+            fork_count INTEGER DEFAULT 0,
+            short_job_count INTEGER DEFAULT 0,
+            -- This offender's share of stall_us. Nullable rather than
+            -- defaulted: a row written before this column existed has an
+            -- unknown share, and zero would claim the offender caused no
+            -- stall at all.
+            attributed_stall_us INTEGER,
+            -- The stall event this row belongs to. Nullable for the same
+            -- reason: rows written before the PSI monitor emitted an id
+            -- genuinely have none, and any default would group unrelated
+            -- events together — inventing exactly the collapse the id was
+            -- added to prevent.
+            event_id TEXT,
+            victim_workload_kind TEXT,
+            victim_workload_root TEXT,
+            victim_workload_name TEXT,
+            offender_workload_kind TEXT,
+            offender_workload_root TEXT,
+            offender_workload_name TEXT,
+            CONSTRAINT victim_identity CHECK (
+                (victim_pod IS NOT NULL AND victim_namespace IS NOT NULL
+                 AND victim_workload_kind IS NULL
+                 AND victim_workload_root IS NULL AND victim_workload_name IS NULL)
+                OR
+                (victim_pod IS NULL AND victim_namespace IS NULL
+                 AND victim_workload_kind IS 'cgroup'
+                 AND victim_workload_root IS NOT NULL AND victim_workload_name IS NOT NULL)
+            ),
+            CONSTRAINT offender_identity CHECK (
+                (offender_pod IS NOT NULL AND offender_namespace IS NOT NULL
+                 AND offender_workload_kind IS NULL
+                 AND offender_workload_root IS NULL AND offender_workload_name IS NULL)
+                OR
+                (offender_pod IS NULL AND offender_namespace IS NULL
+                 AND offender_workload_kind IS 'cgroup'
+                 AND offender_workload_root IS NOT NULL AND offender_workload_name IS NOT NULL)
+                OR
+                (offender_pod IS NULL AND offender_namespace IS NULL
+                 AND offender_workload_kind IS 'host'
+                 AND offender_workload_root IS NULL AND offender_workload_name IS NULL)
+            )
+        )
+        "#
+    )
+}
+
+/// The `stall_attributions` columns that predate the workload identity,
+/// copied across by [`rebuild_stall_attributions_for_workloads`].
+const STALL_ATTRIBUTION_LEGACY_COLUMNS: &str = "id, victim_pod, victim_namespace, offender_pod, \
+     offender_namespace, stall_us, blame_score, timestamp, cpu_share, fork_count, \
+     short_job_count, attributed_stall_us, event_id";
+
+/// Rebuild a pre-workload `stall_attributions` (pod columns `NOT NULL`) into
+/// [`stall_attributions_ddl`]'s shape. SQLite's `ALTER TABLE` cannot drop
+/// `NOT NULL` or add a table CHECK, so this is SQLite's documented table
+/// rebuild, in one transaction: create the new table, copy every row with
+/// its exact `id`, drop the old table, rename, then restore the
+/// AUTOINCREMENT sequence. Indexes are recreated by the caller.
+///
+/// The sequence is the part that matters. Copying rows with explicit ids
+/// sets the new table's `sqlite_sequence` to `MAX(id)`, but the old one can
+/// be higher (rows deleted from the top). The cloud exporter's persisted
+/// `attribution_watermark` may already cover those ids, so a new row
+/// reusing one would never be exported. The rebuilt table keeps
+/// `max(old seq, MAX(id))`.
+///
+/// No `PRAGMA foreign_keys` step: no foreign key, trigger or view refers to
+/// this table. A no-op once the pod columns are nullable, so it runs on
+/// every startup.
+async fn rebuild_stall_attributions_for_workloads(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let victim_pod_not_null: Option<i64> = sqlx::query_scalar(
+        "SELECT \"notnull\" FROM pragma_table_info('stall_attributions') WHERE name = 'victim_pod'",
+    )
+    .fetch_optional(pool)
+    .await?;
+    if victim_pod_not_null != Some(1) {
+        return Ok(());
+    }
+
+    let mut tx = pool.begin().await?;
+    let old_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'stall_attributions'), 0)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("DROP TABLE IF EXISTS stall_attributions_new")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(&stall_attributions_ddl("stall_attributions_new"))
+        .execute(&mut *tx)
+        .await?;
+    let copied = sqlx::query(&format!(
+        "INSERT INTO stall_attributions_new ({STALL_ATTRIBUTION_LEGACY_COLUMNS}) \
+         SELECT {STALL_ATTRIBUTION_LEGACY_COLUMNS} FROM stall_attributions"
+    ))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query("DROP TABLE stall_attributions")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("ALTER TABLE stall_attributions_new RENAME TO stall_attributions")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sqlite_sequence WHERE name = 'stall_attributions'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO sqlite_sequence (name, seq) \
+         VALUES ('stall_attributions', max(?, (SELECT COALESCE(MAX(id), 0) FROM stall_attributions)))",
+    )
+    .bind(old_seq)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    info!(
+        "Rebuilt stall_attributions for workload identities ({} rows, sequence kept at {})",
+        copied, old_seq
+    );
+    Ok(())
+}
+
 /// Remaps `feedback.label` values from the old `Useful | Noise` taxonomy (plus
 /// `wrong_root_cause`, which migrations/003_add_feedback.sql's CHECK
 /// constraint allowed but no Rust enum ever constructed) to the five-way
@@ -1323,5 +1459,385 @@ mod tests {
             )),
             "the recent incident still dedups after pruning"
         );
+    }
+
+    /// `stall_attributions` exactly as `main` created it before the workload
+    /// identity (pod columns NOT NULL), with its indexes.
+    const PRE_WORKLOAD_DDL: &str = r#"
+        CREATE TABLE stall_attributions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            victim_pod TEXT NOT NULL,
+            victim_namespace TEXT NOT NULL,
+            offender_pod TEXT NOT NULL,
+            offender_namespace TEXT NOT NULL,
+            stall_us INTEGER NOT NULL,
+            blame_score REAL NOT NULL,
+            timestamp INTEGER NOT NULL,
+            cpu_share REAL DEFAULT 0.0,
+            fork_count INTEGER DEFAULT 0,
+            short_job_count INTEGER DEFAULT 0,
+            attributed_stall_us INTEGER,
+            event_id TEXT
+        );
+        CREATE INDEX idx_victim_time ON stall_attributions(victim_pod, victim_namespace, timestamp);
+        CREATE INDEX idx_offender_time ON stall_attributions(offender_pod, offender_namespace, timestamp);
+        CREATE INDEX idx_timestamp_attr ON stall_attributions(timestamp);
+        CREATE INDEX idx_attr_event ON stall_attributions(event_id);
+    "#;
+
+    fn blame(offender: &str, ts: u64) -> crate::collectors::psi::BlameAttribution {
+        crate::collectors::psi::BlameAttribution {
+            event_id: format!("evt-{offender}"),
+            victim_pod: "v".to_string(),
+            victim_namespace: "ns".to_string(),
+            offender_pod: offender.to_string(),
+            offender_namespace: "ns2".to_string(),
+            blame_score: 1.0,
+            stall_us: 1_000,
+            attributed_stall_us: 400,
+            timestamp: ts,
+            cpu_share: 0.5,
+            fork_count: 2,
+            short_job_count: 1,
+        }
+    }
+
+    async fn sqlite_seq(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'stall_attributions'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn victim_pod_notnull(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT \"notnull\" FROM pragma_table_info('stall_attributions') WHERE name = 'victim_pod'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn workload_rebuild_keeps_rows_ids_indexes_and_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("incidents.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let legacy = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+        sqlx::raw_sql(PRE_WORKLOAD_DDL)
+            .execute(&legacy)
+            .await
+            .unwrap();
+        for i in 1..=5i64 {
+            sqlx::query(
+                "INSERT INTO stall_attributions (victim_pod, victim_namespace, offender_pod, \
+                 offender_namespace, stall_us, blame_score, timestamp, cpu_share, fork_count, \
+                 short_job_count, attributed_stall_us, event_id) \
+                 VALUES ('v', 'ns', ?, 'ns2', 900, 0.5, ?, 0.25, 3, 1, ?, ?)",
+            )
+            .bind(format!("o{i}"))
+            .bind(1_700_000_000 + i)
+            // A known split on every row: a NULL one is filled by the existing
+            // startup backfill, which is not what this test is about.
+            .bind(300 + i)
+            .bind(if i == 1 {
+                None
+            } else {
+                Some(format!("evt-{i}"))
+            })
+            .execute(&legacy)
+            .await
+            .unwrap();
+        }
+        // Delete the top rows: the sequence (5) now runs ahead of MAX(id) (3),
+        // and the exporter's watermark may already cover ids 4 and 5.
+        sqlx::query("DELETE FROM stall_attributions WHERE id > 3")
+            .execute(&legacy)
+            .await
+            .unwrap();
+        /// Every legacy column, compared field by field (13 columns is past
+        /// the tuple size that implements PartialEq and Debug).
+        #[derive(Debug, PartialEq)]
+        struct LegacyAttr {
+            id: i64,
+            pods: (String, String, String, String),
+            counts: (i64, f64, i64),
+            signals: (f64, i64, i64),
+            split: (Option<i64>, Option<String>),
+        }
+        let select = "SELECT id, victim_pod, victim_namespace, offender_pod, offender_namespace, \
+                      stall_us, blame_score, timestamp, cpu_share, fork_count, short_job_count, \
+                      attributed_stall_us, event_id FROM stall_attributions ORDER BY id";
+        async fn rows(pool: &SqlitePool, select: &str) -> Vec<LegacyAttr> {
+            sqlx::query(select)
+                .fetch_all(pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| LegacyAttr {
+                    id: r.get("id"),
+                    pods: (
+                        r.get("victim_pod"),
+                        r.get("victim_namespace"),
+                        r.get("offender_pod"),
+                        r.get("offender_namespace"),
+                    ),
+                    counts: (r.get("stall_us"), r.get("blame_score"), r.get("timestamp")),
+                    signals: (
+                        r.get("cpu_share"),
+                        r.get("fork_count"),
+                        r.get("short_job_count"),
+                    ),
+                    split: (r.get("attributed_stall_us"), r.get("event_id")),
+                })
+                .collect()
+        }
+        let before = rows(&legacy, select).await;
+        assert_eq!(before.len(), 3);
+        assert_eq!(sqlite_seq(&legacy).await, 5);
+        legacy.close().await;
+
+        let store = IncidentStore::new(&db_path).await.unwrap();
+        assert_eq!(victim_pod_notnull(&store.pool).await, 0, "rebuilt");
+        let after = rows(&store.pool, select).await;
+        assert_eq!(after, before, "every row keeps its id and values");
+        assert_eq!(sqlite_seq(&store.pool).await, 5, "the old sequence is kept");
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'stall_attributions' AND name LIKE 'idx_%' ORDER BY name",
+        )
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            [
+                "idx_attr_event",
+                "idx_offender_time",
+                "idx_timestamp_attr",
+                "idx_victim_time"
+            ]
+        );
+        let leftover: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'stall_attributions_new'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(leftover, 0);
+
+        let id = store
+            .insert_stall_attribution(&blame("new", 1_700_000_100))
+            .await
+            .unwrap();
+        assert_eq!(
+            id, 6,
+            "a new row never reuses an id the watermark may cover"
+        );
+        drop(store);
+
+        // A second start is a no-op: same rows, sequence still advancing.
+        let store = IncidentStore::new(&db_path).await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM stall_attributions")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 4);
+        let id = store
+            .insert_stall_attribution(&blame("newer", 1_700_000_101))
+            .await
+            .unwrap();
+        assert_eq!(id, 7);
+    }
+
+    #[tokio::test]
+    async fn workload_rebuild_of_an_empty_table_keeps_its_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("incidents.db");
+        let opts = SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let legacy = SqlitePoolOptions::new().connect_with(opts).await.unwrap();
+        sqlx::raw_sql(PRE_WORKLOAD_DDL)
+            .execute(&legacy)
+            .await
+            .unwrap();
+        for i in 0..3 {
+            sqlx::query(
+                "INSERT INTO stall_attributions (victim_pod, victim_namespace, offender_pod, \
+                 offender_namespace, stall_us, blame_score, timestamp) \
+                 VALUES ('v', 'ns', 'o', 'ns2', 1, 1.0, ?)",
+            )
+            .bind(i)
+            .execute(&legacy)
+            .await
+            .unwrap();
+        }
+        sqlx::query("DELETE FROM stall_attributions")
+            .execute(&legacy)
+            .await
+            .unwrap();
+        legacy.close().await;
+
+        let store = IncidentStore::new(&db_path).await.unwrap();
+        assert_eq!(victim_pod_notnull(&store.pool).await, 0);
+        let id = store
+            .insert_stall_attribution(&blame("o", 1))
+            .await
+            .unwrap();
+        assert_eq!(id, 4);
+    }
+
+    /// Insert raw identity columns: (victim pod, ns, kind, root, name,
+    /// offender pod, ns, kind, root, name).
+    type Side = (
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
+
+    async fn insert_identity(
+        pool: &SqlitePool,
+        (v0, v1, v2, v3, v4): Side,
+        (o0, o1, o2, o3, o4): Side,
+    ) -> Result<i64, sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO stall_attributions (victim_pod, victim_namespace, victim_workload_kind, \
+             victim_workload_root, victim_workload_name, offender_pod, offender_namespace, \
+             offender_workload_kind, offender_workload_root, offender_workload_name, \
+             stall_us, blame_score, timestamp, attributed_stall_us, event_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 900, 0.9, 1700000000, 500, 'evt-w')",
+        )
+        .bind(v0)
+        .bind(v1)
+        .bind(v2)
+        .bind(v3)
+        .bind(v4)
+        .bind(o0)
+        .bind(o1)
+        .bind(o2)
+        .bind(o3)
+        .bind(o4)
+        .execute(pool)
+        .await
+        .map(|r| r.last_insert_rowid())
+    }
+
+    const LEAF: &str = "agentd-exe_9f3a0c1d2e4b5a6978f0e1d2c3b4a596";
+
+    #[tokio::test]
+    async fn workload_checks_allow_one_identity_per_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IncidentStore::new(dir.path().join("incidents.db"))
+            .await
+            .unwrap();
+        let pod_v: Side = (Some("v"), Some("ns"), None, None, None);
+        let pod_o: Side = (Some("o"), Some("ns2"), None, None, None);
+        let wl_v: Side = (None, None, Some("cgroup"), Some("sandboxes"), Some(LEAF));
+        let host_o: Side = (None, None, Some("host"), None, None);
+        for (v, o) in [
+            (pod_v, pod_o),
+            (wl_v, host_o),
+            (wl_v, wl_v),
+            (pod_v, host_o),
+            (wl_v, pod_o),
+        ] {
+            insert_identity(&store.pool, v, o)
+                .await
+                .expect("legal identity");
+        }
+        let refused: [(&str, Side, Side); 12] = [
+            (
+                "victim pod and workload",
+                (
+                    Some("v"),
+                    Some("ns"),
+                    Some("cgroup"),
+                    Some("sandboxes"),
+                    Some(LEAF),
+                ),
+                pod_o,
+            ),
+            ("victim neither", (None, None, None, None, None), pod_o),
+            ("victim host", (None, None, Some("host"), None, None), pod_o),
+            (
+                "victim cgroup without kind",
+                (None, None, None, Some("sandboxes"), Some(LEAF)),
+                pod_o,
+            ),
+            (
+                "victim cgroup without name",
+                (None, None, Some("cgroup"), Some("sandboxes"), None),
+                pod_o,
+            ),
+            (
+                "victim half a pod",
+                (Some("v"), None, None, None, None),
+                pod_o,
+            ),
+            (
+                "offender host with a root",
+                wl_v,
+                (None, None, Some("host"), Some("sandboxes"), None),
+            ),
+            (
+                "offender host with a name",
+                wl_v,
+                (None, None, Some("host"), None, Some(LEAF)),
+            ),
+            (
+                "offender cgroup without root",
+                wl_v,
+                (None, None, Some("cgroup"), None, Some(LEAF)),
+            ),
+            (
+                "offender unknown kind",
+                wl_v,
+                (None, None, Some("pod"), Some("sandboxes"), Some(LEAF)),
+            ),
+            (
+                "offender pod and host",
+                wl_v,
+                (Some("o"), Some("ns2"), Some("host"), None, None),
+            ),
+            ("offender neither", wl_v, (None, None, None, None, None)),
+        ];
+        for (why, v, o) in refused {
+            let err = insert_identity(&store.pool, v, o).await.expect_err(why);
+            assert!(
+                err.to_string().contains("CHECK constraint failed"),
+                "{why}: expected a CHECK violation, got {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn attribution_query_skips_workload_offenders() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IncidentStore::new(dir.path().join("incidents.db"))
+            .await
+            .unwrap();
+        store
+            .insert_stall_attribution(&blame("etl", 1_700_000_000))
+            .await
+            .unwrap();
+        insert_identity(
+            &store.pool,
+            (Some("v"), Some("ns"), None, None, None),
+            (None, None, Some("host"), None, None),
+        )
+        .await
+        .unwrap();
+        let (rows, watermark) = store
+            .query_attributions_filtered("v", "ns", 1_699_999_999, 1_700_000_001, None, None)
+            .await
+            .expect("a NULL offender pod must not fail the query");
+        assert_eq!(watermark, 2);
+        let offenders: Vec<&str> = rows.iter().map(|r| r.offender_pod.as_str()).collect();
+        assert_eq!(offenders, ["etl"]);
     }
 }
