@@ -684,6 +684,16 @@ impl Exporter {
             "short_job_count": attr.short_job_count,
             "stall_event_id": attr.event_id,
         });
+        // Workload rows (I7) say which side was observed and which was
+        // inferred, in the `details.evidence` form the collectors use. Pod
+        // rows keep their 1.0.0 bytes, so golden output and replays of
+        // already-sealed batches are unchanged.
+        if row.victim_workload.is_some() || row.offender_workload.is_some() {
+            details["evidence"] = serde_json::json!({
+                "victim_stall": "measured",
+                "offender": "inferred",
+            });
+        }
         // No identity or secret keys are built above; scrub anyway so a field
         // added later cannot bypass the export policy.
         scrub_workloads(&mut details, &self.config.cgroup_roots, self.policy);
@@ -1548,6 +1558,10 @@ mod tests {
         assert_eq!(pod["subject"]["pod"], "payment-api");
         assert!(pod.get("workload").is_none());
         assert_eq!(pod["details"]["offender"]["pod"], "image-resizer");
+        assert!(
+            pod["details"].get("evidence").is_none(),
+            "pod rows keep their 1.0.0 details: {pod}"
+        );
 
         for (event, offender) in [
             (events[1], serde_json::json!({"kind": "host"})),
@@ -1567,6 +1581,8 @@ mod tests {
                 serde_json::json!({ "workload": offender })
             );
             assert_eq!(p["details"]["stall_event_id"], "evt-w");
+            assert_eq!(p["details"]["evidence"]["offender"], "inferred");
+            assert_eq!(p["details"]["evidence"]["victim_stall"], "measured");
         }
     }
 
