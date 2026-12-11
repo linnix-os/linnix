@@ -48,8 +48,6 @@ async fn a_stalled_leaf_is_paired_with_the_host_without_kubernetes() {
     };
     let context = Arc::new(ContextStore::new(Duration::from_secs(60), 1000, None));
     context.update_process_stats();
-    std::thread::sleep(Duration::from_millis(500));
-    context.update_process_stats();
 
     let store = Arc::new(
         IncidentStore::new(tmp.path().join("incidents.db"))
@@ -58,6 +56,7 @@ async fn a_stalled_leaf_is_paired_with_the_host_without_kubernetes() {
     );
     let metrics = Arc::new(BlameMetrics::new("node-1"));
     let sink = Arc::new(AttributionSink::new(metrics.clone(), None, "node-1"));
+    let stats = context.clone();
     let monitor = PsiMonitor::new(None, context, Some(store.clone()), 0, sink)
         .with_cgroup_root(tmp.path())
         .with_workload_roots(vec!["agentos".to_string()])
@@ -65,12 +64,15 @@ async fn a_stalled_leaf_is_paired_with_the_host_without_kubernetes() {
     let handle = tokio::spawn(monitor.run());
 
     // The leaf keeps stalling, 500 ms per write, while the monitor scans.
+    // Process CPU is refreshed alongside, as the daemon's stats task does:
+    // one pair of samples can read every process as idle.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut total = 0;
     let rows = loop {
         total += 500_000;
         write_pressure(&leaf, total);
         tokio::time::sleep(Duration::from_millis(400)).await;
+        stats.update_process_stats();
         let rows = store.export_attributions(0, 10).await.unwrap();
         if !rows.is_empty() || Instant::now() >= deadline {
             break rows;

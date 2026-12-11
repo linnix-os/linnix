@@ -22,7 +22,7 @@ use std::time::Instant;
 use log::warn;
 use sha2::{Digest, Sha256};
 
-use super::model::{AttributionQuality, BatchEnvelope, Event, SCHEMA_VERSION};
+use super::model::{AttributionQuality, BatchEnvelope, Event};
 use super::{MAX_BATCH_BYTES, MAX_EVENTS_PER_BATCH, SEAL_INTERVAL_SECS};
 
 /// Identity fields baked into every batch envelope. The sealer needs them at
@@ -34,6 +34,8 @@ pub struct SealIdentity {
     pub cluster_id: String,
     pub node_id: String,
     pub agent_instance_id: String,
+    /// [`super::model::schema_version`]: fixed for the exporter's lifetime.
+    pub schema_version: &'static str,
 }
 
 /// `sent_at` always serializes to exactly 24 bytes (`YYYY-MM-DDTHH:MM:SS.sssZ`
@@ -107,7 +109,7 @@ impl BatchSealer {
         // prospective size of n events is
         // `empty_envelope_len + sum(event_bytes) + (n - 1)` commas.
         let template = BatchEnvelope {
-            schema_version: SCHEMA_VERSION.to_string(),
+            schema_version: identity.schema_version.to_string(),
             tenant_id: identity.tenant_id.clone(),
             cluster_id: identity.cluster_id.clone(),
             node_id: identity.node_id.clone(),
@@ -238,7 +240,7 @@ impl BatchSealer {
         let event_count = self.events.len();
 
         let envelope = BatchEnvelope {
-            schema_version: SCHEMA_VERSION.to_string(),
+            schema_version: self.identity.schema_version.to_string(),
             tenant_id: ctx.tenant_id.to_string(),
             cluster_id: ctx.cluster_id.to_string(),
             node_id: ctx.node_id.to_string(),
@@ -292,6 +294,7 @@ mod tests {
             cluster_id: "clu_1".to_string(),
             node_id: "node_1".to_string(),
             agent_instance_id: "instance-1".to_string(),
+            schema_version: crate::cloud::model::SCHEMA_VERSION,
         }
     }
 
@@ -303,6 +306,7 @@ mod tests {
             cluster_id: "123e4567-e89b-12d3-a456-426614174001".to_string(),
             node_id: "123e4567-e89b-12d3-a456-426614174002".to_string(),
             agent_instance_id: "123e4567-e89b-12d3-a456-426614174003".to_string(),
+            schema_version: crate::cloud::model::SCHEMA_VERSION,
         }
     }
 
@@ -354,6 +358,7 @@ mod tests {
                 detection_type: "fork_storm".to_string(),
                 severity: Severity::Warning,
                 subject: None,
+                workload: None,
                 window: TimeRange {
                     start: rfc3339(1_700_000_000 - 10),
                     end: rfc3339(1_700_000_000),

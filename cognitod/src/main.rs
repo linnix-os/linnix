@@ -1010,6 +1010,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     cluster_id_override: cloud.cluster_id.clone(),
                     node_id_override: cloud.node_id.clone(),
                     export_process_identity: cloud.export_process_identity,
+                    cgroup_roots: config.attribution.cgroup_roots.clone(),
                     state_dir,
                     loss_counters: Some(Arc::clone(&metrics)),
                     quality: cognitod::cloud::QualitySnapshot {

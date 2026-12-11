@@ -124,6 +124,7 @@ fn exporter_config(
         cluster_id_override: Some("clu-eval".to_string()),
         node_id_override: Some("node-eval-1".to_string()),
         export_process_identity: false,
+        cgroup_roots: Vec::new(),
         state_dir: state_dir.to_path_buf(),
         quality: QualitySnapshot {
             transport: "perf".to_string(),
