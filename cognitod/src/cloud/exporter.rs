@@ -616,8 +616,12 @@ impl Exporter {
         let detection_type = detection_type_for(&incident.event_type)?.to_string();
         let occurred = incident.timestamp;
         let (window_start, window_end) = detection_window(incident);
-        let mut details = scrub_snapshot(incident.system_snapshot.as_deref(), self.policy)
-            .unwrap_or_else(|| Value::Object(Default::default()));
+        let mut details = scrub_snapshot(
+            incident.system_snapshot.as_deref(),
+            self.policy,
+            &self.config.cgroup_roots,
+        )
+        .unwrap_or_else(|| Value::Object(Default::default()));
         add_trigger(&mut details, incident);
         let instance = self.identity.agent_instance_id();
         Some(Event {
@@ -687,11 +691,18 @@ impl Exporter {
         // The victim sits outside `details`, so it passes the same check
         // here. A refused victim is dropped, which leaves the event with no
         // identity: the hub stores it opaque rather than mis-projecting it.
-        let victim_workload = row.victim_workload.clone().filter(|w| {
-            self.policy.export_process_identity
-                || serde_json::to_value(w)
-                    .is_ok_and(|v| is_exportable_workload(&v, &self.config.cgroup_roots))
-        });
+        // A victim is always a `cgroup` workload (the hub and the SQLite
+        // CHECK agree); `host` is offender-only and never passes here, opt-in
+        // or not.
+        let victim_workload = row
+            .victim_workload
+            .clone()
+            .filter(|w| matches!(w, crate::workload::WorkloadIdentity::Cgroup { .. }))
+            .filter(|w| {
+                self.policy.export_process_identity
+                    || serde_json::to_value(w)
+                        .is_ok_and(|v| is_exportable_workload(&v, &self.config.cgroup_roots))
+            });
         Event {
             event_id: format!("attribution-{}", row.id),
             event_idempotency_key: format!("e:attr:{instance}:{}", row.id),
@@ -1574,6 +1585,43 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["payload"]["subject"]["pod"], "payment-api");
         assert!(!envelope.to_string().contains("\"workload\""));
+    }
+
+    #[tokio::test]
+    async fn a_host_victim_is_never_exported() {
+        // The SQLite CHECK refuses this row, so it is built by hand: the
+        // exporter must hold the same line on its own.
+        let h = build_exporter_with_roots(
+            tempfile::tempdir().unwrap().path(),
+            "http://127.0.0.1:9/unused",
+            harness("http://127.0.0.1:9/unused").await.store,
+            vec!["agentos".into()],
+        )
+        .await;
+        let mut row = crate::incidents::ExportedAttribution {
+            id: 1,
+            victim_pod: String::new(),
+            victim_namespace: String::new(),
+            victim_workload: Some(crate::workload::WorkloadIdentity::Host),
+            offender_workload: Some(leaf('b')),
+            attribution: crate::incidents::StallAttribution {
+                offender_pod: String::new(),
+                offender_namespace: String::new(),
+                stall_us: 1,
+                attributed_stall_us: Some(1),
+                blame_score: 1.0,
+                timestamp: 1_700_000_000,
+                cpu_share: 1.0,
+                fork_count: 0,
+                short_job_count: 0,
+                event_id: None,
+            },
+        };
+        let v = serde_json::to_value(h.attribution_event(&row)).unwrap();
+        assert!(v["payload"].get("workload").is_none(), "{v}");
+        row.victim_workload = Some(leaf('a'));
+        let v = serde_json::to_value(h.attribution_event(&row)).unwrap();
+        assert_eq!(v["payload"]["workload"]["kind"], "cgroup");
     }
 
     #[tokio::test]

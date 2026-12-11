@@ -14,10 +14,11 @@
 //! The pure parts take their inputs as arguments, so they are tested without
 //! `/proc` or `/sys/fs/cgroup`.
 //!
-//! Phase 1 pairing is CPU only (I9). Blame comes from CPU share read from
-//! `/proc`. The fork and short-job terms are scored when counts are supplied,
-//! but `ContextStore` counts them by pod only, so on this path they are not
-//! wired yet.
+//! I9 scores CPU share from `/proc`, plus the fork and short-job terms where
+//! eBPF is attached. Only the first is wired: [`calculate_workload_attributions`]
+//! scores fork and short-job counts when given them, but `ContextStore` counts
+//! them by pod only, so `PsiMonitor` passes none. This is a known deferral,
+//! not full I9 conformance.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,14 +41,20 @@ pub enum OffenderKey {
 }
 
 /// The cgroup2 path from `/proc/<pid>/cgroup`: the `0::` line, with its
-/// leading `/` kept. `None` when there is no `0::` line (no cgroup2), or when
-/// the path is not absolute (a hybrid-mode or namespaced oddity).
+/// leading `/` kept. `None` when there is no `0::` line (no cgroup2), when
+/// the path is not absolute, or when it has a `..` component.
+///
+/// `..` is how the kernel shows a cgroup outside the reader's cgroup
+/// namespace: run in a container with a private namespace, cognitod sees
+/// host processes as `/../…`. Such a path can't be placed against the
+/// configured roots, so the pid is left out rather than guessed at, which
+/// would credit an agentd offender to `host`.
 pub fn parse_proc_cgroup(content: &str) -> Option<String> {
     content
         .lines()
         .find_map(|l| l.strip_prefix("0::"))
         .map(str::trim)
-        .filter(|p| p.starts_with('/'))
+        .filter(|p| p.starts_with('/') && !p.split('/').any(|c| c == ".."))
         .map(str::to_string)
 }
 
@@ -377,6 +384,9 @@ mod tests {
         );
         assert_eq!(parse_proc_cgroup("12:cpu:/x\n"), None);
         assert_eq!(parse_proc_cgroup("0::relative\n"), None);
+        // Outside the reader's cgroup namespace.
+        assert_eq!(parse_proc_cgroup("0::/../agentos/agentd-exe_x\n"), None);
+        assert_eq!(parse_proc_cgroup("0::/a/../b\n"), None);
     }
 
     #[test]

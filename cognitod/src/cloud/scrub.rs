@@ -148,7 +148,10 @@ pub fn scrub_workloads(value: &mut Value, roots: &[String], policy: ScrubPolicy)
     }
     match value {
         Value::Object(map) => {
-            map.retain(|key, v| key != "workload" || is_exportable_workload(v, roots));
+            // Case-insensitive, like `scrub_value`'s key matching.
+            map.retain(|key, v| {
+                !key.eq_ignore_ascii_case("workload") || is_exportable_workload(v, roots)
+            });
             for child in map.values_mut() {
                 scrub_workloads(child, roots, policy);
             }
@@ -166,9 +169,17 @@ pub fn scrub_workloads(value: &mut Value, roots: &[String], policy: ScrubPolicy)
 /// scrubbed value (an object), or `None` when there is no snapshot or it
 /// isn't valid JSON — the caller then ships an empty details object rather
 /// than inventing one.
-pub fn scrub_snapshot(snapshot: Option<&str>, policy: ScrubPolicy) -> Option<Value> {
+///
+/// `workload` objects are checked against `roots` first, as on
+/// attributions: snapshots carry none today, so this is defense in depth.
+pub fn scrub_snapshot(
+    snapshot: Option<&str>,
+    policy: ScrubPolicy,
+    roots: &[String],
+) -> Option<Value> {
     let raw = snapshot?;
     let mut value: Value = serde_json::from_str(raw).ok()?;
+    scrub_workloads(&mut value, roots, policy);
     scrub_value(&mut value, policy);
     Some(value)
 }
@@ -298,9 +309,9 @@ mod tests {
 
     #[test]
     fn scrub_snapshot_returns_none_for_missing_or_invalid_json() {
-        assert!(scrub_snapshot(None, STRICT).is_none());
-        assert!(scrub_snapshot(Some("not json"), STRICT).is_none());
-        let v = scrub_snapshot(Some(r#"{"a": 1, "pid": 2}"#), STRICT).unwrap();
+        assert!(scrub_snapshot(None, STRICT, &[]).is_none());
+        assert!(scrub_snapshot(Some("not json"), STRICT, &[]).is_none());
+        let v = scrub_snapshot(Some(r#"{"a": 1, "pid": 2}"#), STRICT, &[]).unwrap();
         assert_eq!(v["a"], 1);
         assert!(v.get("pid").is_none());
     }
@@ -329,6 +340,19 @@ mod tests {
             assert!(v[k].get("workload").is_none(), "{k}: {v}");
         }
         assert_eq!(v["h"], json!({"pod": "p"}), "cgroup keys are still dropped");
+
+        // The key is matched case-insensitively, and snapshots get the
+        // same check.
+        let mut v = json!({"Workload": {"kind": "host", "x": 1}});
+        scrub_workloads(&mut v, &roots, STRICT);
+        assert!(v.get("Workload").is_none(), "{v}");
+        let v = scrub_snapshot(
+            Some(r#"{"workload": {"kind": "cgroup", "root": "other", "name": "x"}, "a": 1}"#),
+            STRICT,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(v, json!({"a": 1}));
 
         // Opt-in keeps workloads as they are.
         let mut v = json!({"workload": {"kind": "cgroup", "root": "other", "name": "x"}});

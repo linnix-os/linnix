@@ -966,12 +966,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Blame metrics live for the process lifetime: the PSI monitor writes to
     // them and /metrics/prometheus reads them, so a scrape never has to query
     // the incident database.
-    let blame_metrics = Arc::new(cognitod::attribution::BlameMetrics::new(
-        k8s_context
-            .as_ref()
-            .map(|ctx| ctx.node_name.clone())
-            .unwrap_or_else(|| "unknown".to_string()),
-    ));
+    // Without Kubernetes, the node is named as the cloud exporter names it:
+    // `[cloud] node_id`, then NODE_NAME, HOSTNAME and the OS hostname.
+    let node_name = k8s_context
+        .as_ref()
+        .map(|ctx| ctx.node_name.clone())
+        .unwrap_or_else(|| {
+            cognitod::cloud::identity::resolve_node_id(config.cloud.node_id.as_deref())
+        });
+    let blame_metrics = Arc::new(cognitod::attribution::BlameMetrics::new(node_name.clone()));
 
     // Linnix Cloud exporter: strictly opt-in. Spawns only when [cloud] is
     // explicitly enabled with an endpoint, tenant, and token; anything that
@@ -1036,17 +1039,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // there is a Kubernetes context, and agentd leaves on any configured
     // `[attribution] cgroup_roots`, with or without one.
     if k8s_context.is_some() || !config.attribution.cgroup_roots.is_empty() {
-        let host = k8s_context
-            .as_ref()
-            .map(|ctx| ctx.node_name.clone())
-            .unwrap_or_else(|| "unknown".to_string());
         let sink = Arc::new(
             cognitod::attribution::AttributionSink::new(
                 blame_metrics.clone(),
                 alert_tx
                     .clone()
                     .map(|tx| cognitod::attribution::AlertOutput::new(tx, Arc::clone(&metrics))),
-                host,
+                node_name.clone(),
             )
             .with_threshold_us(config.psi.attribution_threshold_ms.saturating_mul(1_000))
             .with_cooldown(std::time::Duration::from_secs(

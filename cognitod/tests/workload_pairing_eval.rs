@@ -36,9 +36,11 @@ async fn a_stalled_leaf_is_paired_with_the_host_without_kubernetes() {
 
     // A busy thread, so the system-wide CPU scan has a host offender.
     let busy = Arc::new(AtomicBool::new(true));
+    let (tid_tx, tid_rx) = std::sync::mpsc::channel();
     let spinner = {
         let busy = busy.clone();
         std::thread::spawn(move || {
+            tid_tx.send(unsafe { libc::gettid() } as u32).unwrap();
             let mut x = 0u64;
             while busy.load(Ordering::Relaxed) {
                 x = x.wrapping_add(1);
@@ -46,6 +48,7 @@ async fn a_stalled_leaf_is_paired_with_the_host_without_kubernetes() {
             }
         })
     };
+    let spinner_tid = tid_rx.recv().unwrap();
     let context = Arc::new(ContextStore::new(Duration::from_secs(60), 1000, None));
     context.update_process_stats();
 
@@ -78,6 +81,15 @@ async fn a_stalled_leaf_is_paired_with_the_host_without_kubernetes() {
             break rows;
         }
     };
+    // The spinner is a thread of this process, whose CPU already includes
+    // it: listing it too would double the host's share.
+    let pids: Vec<u32> = stats
+        .top_cpu_processes_pids_systemwide(32)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
+    assert!(pids.contains(&std::process::id()), "{pids:?}");
+    assert!(!pids.contains(&spinner_tid), "thread listed: {pids:?}");
     handle.abort();
     busy.store(false, Ordering::Relaxed);
     spinner.join().unwrap();

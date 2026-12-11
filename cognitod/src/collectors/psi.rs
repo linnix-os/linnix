@@ -1186,10 +1186,13 @@ impl PsiMonitor {
             return;
         }
 
-        // Read once per tick and shared by every leaf that fired.
+        // Refreshed on fire: the stats task samples every few seconds, so
+        // its snapshot can name pids that have exited and miss a burst that
+        // began since. Read once and shared by every leaf that fired.
+        self.context.update_process_stats();
         let consumers: Vec<_> = self
             .context
-            .top_cpu_pids_systemwide(SYSTEM_SCAN_TOP_N)
+            .top_cpu_processes_pids_systemwide(SYSTEM_SCAN_TOP_N)
             .into_iter()
             .filter_map(|(pid, cpu)| {
                 let content = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
@@ -1208,8 +1211,10 @@ impl PsiMonitor {
                 victim: stall.victim.clone(),
                 stall_us: stall.stall_us,
                 consumers: consumers.clone(),
-                // ContextStore counts forks and short jobs by pod only; on
-                // this path blame is CPU share alone (contract I9).
+                // Deferred, not I9-conformant yet: I9 adds the fork and
+                // short-job terms where eBPF is attached, but ContextStore
+                // counts them by pod only. Until it counts by cgroup, blame
+                // here is CPU share alone, with or without eBPF.
                 fork_counts: HashMap::new(),
                 short_job_counts: HashMap::new(),
                 timestamp,
