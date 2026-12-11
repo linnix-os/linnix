@@ -4169,6 +4169,8 @@ mod tests {
         let blame = Arc::new(cognitod::attribution::BlameMetrics::new("test-node"));
         blame.record_victim_pressure("payments", "payment-api", "container-1", 900_000);
         blame.record_attribution(&cognitod::collectors::psi::BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: "evt-fixture".to_string(),
             victim_pod: "payment-api".to_string(),
             victim_namespace: "payments".to_string(),
@@ -4451,6 +4453,8 @@ mod tests {
             .as_secs();
 
         let row = |offender: &str, blame: f64| cognitod::collectors::psi::BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: format!("evt-{offender}"),
             victim_pod: "payment-api".to_string(),
             victim_namespace: "payments".to_string(),
@@ -4568,6 +4572,8 @@ mod tests {
         for (event, offender) in [("evt-a", "image-resizer"), ("evt-b", "batch-etl")] {
             store
                 .insert_stall_attribution(&cognitod::collectors::psi::BlameAttribution {
+                    victim_workload: None,
+                    offender_workload: None,
                     event_id: event.to_string(),
                     victim_pod: "payment-api".to_string(),
                     victim_namespace: "payments".to_string(),

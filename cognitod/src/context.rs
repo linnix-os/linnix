@@ -506,6 +506,34 @@ impl ContextStore {
         entries
     }
 
+    /// As [`Self::top_cpu_pids_systemwide`], but processes only: Linux tasks
+    /// (threads), which sysinfo lists beside their process, are dropped
+    /// before truncating. A process's CPU already includes its threads', so
+    /// counting both would roughly double a multithreaded workload's share,
+    /// and thread entries could push real processes out of the top `limit`.
+    ///
+    /// Used by workload pairing on configured cgroup roots. The pod path
+    /// still reads [`Self::top_cpu_pids_systemwide`], which has the same
+    /// double count.
+    pub fn top_cpu_processes_pids_systemwide(&self, limit: usize) -> Vec<(u32, f32)> {
+        use std::cmp::Ordering;
+
+        let sys = self.sys.lock().unwrap();
+        let mut entries: Vec<(u32, f32)> = sys
+            .processes()
+            .values()
+            .filter(|proc| proc.thread_kind().is_none())
+            .filter_map(|proc| {
+                let cpu = proc.cpu_usage();
+                (cpu > 0.0).then(|| (proc.pid().as_u32(), cpu))
+            })
+            .collect();
+
+        entries.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        entries.truncate(limit);
+        entries
+    }
+
     /// Get top CPU processes from the entire system (not just eBPF-tracked ones).
     /// This is a fallback for circuit breaker when no eBPF-tracked processes exist.
     pub fn top_cpu_processes_systemwide(&self, limit: usize) -> Vec<ProcessMemorySummary> {

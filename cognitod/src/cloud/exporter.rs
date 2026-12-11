@@ -30,7 +30,9 @@ use super::model::{
     DetailLevel, DetectionAction, DetectionPayload, Event, EventPayload, EventType, FallbackMode,
     HeartbeatPayload, Severity, TimeRange, Transport, WorkloadRef, detection_type_for, rfc3339,
 };
-use super::scrub::{ScrubPolicy, scrub_snapshot, scrub_value};
+use super::scrub::{
+    ScrubPolicy, is_exportable_workload, scrub_snapshot, scrub_value, scrub_workloads,
+};
 use super::seal::{BatchSealer, PushOutcome, SealContext, SealIdentity, SealedBatch};
 use super::sender::{SendDecision, Sender, backoff_delay};
 use super::spool::{Spool, SpoolPriority};
@@ -45,6 +47,9 @@ pub struct ExporterConfig {
     pub cluster_id_override: Option<String>,
     pub node_id_override: Option<String>,
     pub export_process_identity: bool,
+    /// `[attribution] cgroup_roots`, normalized. Non-empty switches export to
+    /// schema 1.1.0 and is the set of roots a workload may name.
+    pub cgroup_roots: Vec<String>,
     pub state_dir: PathBuf,
     pub quality: QualitySnapshot,
     /// Source of the kernel event-loss counters reported in heartbeats.
@@ -98,6 +103,7 @@ fn new_sealer(
     quality: AttributionQuality,
     tenant_id: &str,
     identity: &IdentityStore,
+    cgroup_roots_configured: bool,
 ) -> BatchSealer {
     BatchSealer::new(
         quality,
@@ -106,6 +112,7 @@ fn new_sealer(
             cluster_id: identity.cluster_id().to_string(),
             node_id: identity.node_id().to_string(),
             agent_instance_id: identity.agent_instance_id().to_string(),
+            schema_version: super::model::schema_version(cgroup_roots_configured),
         },
     )
 }
@@ -162,7 +169,12 @@ impl Exporter {
         let watermark = identity.export_watermark();
         let attribution_watermark = identity.attribution_watermark();
         let last_evictions = blame.evictions();
-        let sealer = new_sealer(quality, &config.tenant_id, &identity);
+        let sealer = new_sealer(
+            quality,
+            &config.tenant_id,
+            &identity,
+            !config.cgroup_roots.is_empty(),
+        );
         let mut exporter = Self {
             config,
             identity,
@@ -217,7 +229,12 @@ impl Exporter {
         let quality = self.config.quality.quality();
         if quality != self.sealer.quality() {
             self.seal_and_spool().await;
-            self.sealer = new_sealer(quality, &self.config.tenant_id, &self.identity);
+            self.sealer = new_sealer(
+                quality,
+                &self.config.tenant_id,
+                &self.identity,
+                !self.config.cgroup_roots.is_empty(),
+            );
             let degradation = self.degradation_event();
             self.push_event(degradation, SpoolPriority::DegradationState)
                 .await;
@@ -292,6 +309,19 @@ impl Exporter {
             }
         };
         for row in &rows {
+            // A workload row has no 1.0.0 shape: sending it with empty pods
+            // would only be stored as an opaque detection. Skip it while no
+            // roots are configured (they were, when it was written).
+            if self.config.cgroup_roots.is_empty()
+                && (row.victim_workload.is_some() || row.offender_workload.is_some())
+            {
+                debug!(
+                    "[cloud] skipping workload attribution {}: no cgroup_roots, schema 1.0.0",
+                    row.id
+                );
+                self.pushed_attribution_watermark = self.pushed_attribution_watermark.max(row.id);
+                continue;
+            }
             let event = self.attribution_event(row);
             if !self.push_event(event, SpoolPriority::Detection).await {
                 warn!(
@@ -586,8 +616,12 @@ impl Exporter {
         let detection_type = detection_type_for(&incident.event_type)?.to_string();
         let occurred = incident.timestamp;
         let (window_start, window_end) = detection_window(incident);
-        let mut details = scrub_snapshot(incident.system_snapshot.as_deref(), self.policy)
-            .unwrap_or_else(|| Value::Object(Default::default()));
+        let mut details = scrub_snapshot(
+            incident.system_snapshot.as_deref(),
+            self.policy,
+            &self.config.cgroup_roots,
+        )
+        .unwrap_or_else(|| Value::Object(Default::default()));
         add_trigger(&mut details, incident);
         let instance = self.identity.agent_instance_id();
         Some(Event {
@@ -602,6 +636,7 @@ impl Exporter {
                 // v1: we don't resolve incidents to pod/namespace workload
                 // identity; workload attribution is a follow-up.
                 subject: None,
+                workload: None,
                 window: TimeRange {
                     start: rfc3339(window_start),
                     end: rfc3339(window_end),
@@ -624,11 +659,18 @@ impl Exporter {
         let attr = &row.attribution;
         let instance = self.identity.agent_instance_id();
         let at = attr.timestamp as i64;
-        let mut details = serde_json::json!({
-            "offender": {
+        // Each side is a pod or, on a configured cgroup root, a workload
+        // (schema 1.1.0): the offender as `{"workload": …}`, the victim as
+        // `payload.workload` with no `subject`.
+        let offender = match &row.offender_workload {
+            Some(w) => serde_json::json!({ "workload": w }),
+            None => serde_json::json!({
                 "namespace": attr.offender_namespace,
                 "pod": attr.offender_pod,
-            },
+            }),
+        };
+        let mut details = serde_json::json!({
+            "offender": offender,
             // The victim's total stall for the window. Repeats across every
             // offender of one stall event: group by `stall_event_id`, never
             // sum this across rows.
@@ -642,9 +684,35 @@ impl Exporter {
             "short_job_count": attr.short_job_count,
             "stall_event_id": attr.event_id,
         });
+        // Workload rows (I7) say which side was observed and which was
+        // inferred, in the `details.evidence` form the collectors use. Pod
+        // rows keep their 1.0.0 bytes, so golden output and replays of
+        // already-sealed batches are unchanged.
+        if row.victim_workload.is_some() || row.offender_workload.is_some() {
+            details["evidence"] = serde_json::json!({
+                "victim_stall": "measured",
+                "offender": "inferred",
+            });
+        }
         // No identity or secret keys are built above; scrub anyway so a field
         // added later cannot bypass the export policy.
+        scrub_workloads(&mut details, &self.config.cgroup_roots, self.policy);
         scrub_value(&mut details, self.policy);
+        // The victim sits outside `details`, so it passes the same check
+        // here. A refused victim is dropped, which leaves the event with no
+        // identity: the hub stores it opaque rather than mis-projecting it.
+        // A victim is always a `cgroup` workload (the hub and the SQLite
+        // CHECK agree); `host` is offender-only and never passes here, opt-in
+        // or not.
+        let victim_workload = row
+            .victim_workload
+            .clone()
+            .filter(|w| matches!(w, crate::workload::WorkloadIdentity::Cgroup { .. }))
+            .filter(|w| {
+                self.policy.export_process_identity
+                    || serde_json::to_value(w)
+                        .is_ok_and(|v| is_exportable_workload(&v, &self.config.cgroup_roots))
+            });
         Event {
             event_id: format!("attribution-{}", row.id),
             event_idempotency_key: format!("e:attr:{instance}:{}", row.id),
@@ -655,11 +723,12 @@ impl Exporter {
                 detection_type: DETECTION_STALL_ATTRIBUTION.to_string(),
                 // An attribution explains a stall; it is not itself an alert.
                 severity: Severity::Info,
-                subject: Some(WorkloadRef {
+                subject: row.victim_workload.is_none().then(|| WorkloadRef {
                     namespace: row.victim_namespace.clone(),
                     pod: row.victim_pod.clone(),
                     container_id: None,
                 }),
+                workload: victim_workload,
                 // The sustained-pressure window is config-dependent and not
                 // stored on the row, so the window marks the one second in
                 // which the attribution was computed.
@@ -777,6 +846,15 @@ mod tests {
         endpoint: &str,
         store: Arc<IncidentStore>,
     ) -> Exporter {
+        build_exporter_with_roots(state_dir, endpoint, store, Vec::new()).await
+    }
+
+    async fn build_exporter_with_roots(
+        state_dir: &std::path::Path,
+        endpoint: &str,
+        store: Arc<IncidentStore>,
+        cgroup_roots: Vec<String>,
+    ) -> Exporter {
         let blame = Arc::new(BlameMetrics::new("test-node"));
         let config = ExporterConfig {
             endpoint: endpoint.to_string(),
@@ -785,6 +863,7 @@ mod tests {
             cluster_id_override: Some("clu_test".to_string()),
             node_id_override: Some("node_test".to_string()),
             export_process_identity: false,
+            cgroup_roots,
             state_dir: state_dir.to_path_buf(),
             loss_counters: None,
             quality: QualitySnapshot {
@@ -1344,6 +1423,8 @@ mod tests {
 
     fn sample_attribution(event: &str, offender: &str) -> crate::collectors::psi::BlameAttribution {
         crate::collectors::psi::BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: event.to_string(),
             victim_pod: "payment-api".to_string(),
             victim_namespace: "payments".to_string(),
@@ -1403,6 +1484,179 @@ mod tests {
         for key in ["comm", "pid", "cmdline", "cgroup_path"] {
             assert!(!v.to_string().contains(&format!("\"{key}\"")), "{key}");
         }
+    }
+
+    fn leaf(c: char) -> crate::workload::WorkloadIdentity {
+        crate::workload::WorkloadIdentity::Cgroup {
+            root: "agentos".into(),
+            name: format!("agentd-exe_{}", c.to_string().repeat(32)),
+        }
+    }
+
+    fn workload_attribution(
+        event: &str,
+        offender: crate::workload::WorkloadIdentity,
+    ) -> crate::collectors::psi::BlameAttribution {
+        let mut attr = sample_attribution(event, "");
+        attr.victim_pod.clear();
+        attr.victim_namespace.clear();
+        attr.offender_namespace.clear();
+        attr.victim_workload = Some(leaf('a'));
+        attr.offender_workload = Some(offender);
+        attr
+    }
+
+    /// Ships one tick's batch to a mock edge and returns its envelope.
+    async fn export_once(
+        cgroup_roots: Vec<String>,
+        rows: &[crate::collectors::psi::BlameAttribution],
+    ) -> Value {
+        let (url, edge) = spawn_mock_edge().await;
+        edge.script.lock().unwrap().push_back((202, None));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            IncidentStore::new(dir.path().join("incidents.db"))
+                .await
+                .unwrap(),
+        );
+        for row in rows {
+            store.insert_stall_attribution(row).await.unwrap();
+        }
+        let mut exporter =
+            build_exporter_with_roots(dir.path(), &url, store.clone(), cgroup_roots).await;
+        exporter.tick().await;
+        exporter.seal_and_spool().await;
+        exporter.drain().await;
+        assert_eq!(
+            exporter.pushed_attribution_watermark,
+            rows.len() as i64,
+            "every row, sent or skipped, is behind the watermark"
+        );
+        let requests = edge.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        serde_json::from_slice(&gunzip(&requests[0].body)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn workload_attributions_export_as_1_1_0_when_roots_are_configured() {
+        use crate::workload::WorkloadIdentity;
+        let envelope = export_once(
+            vec!["agentos".into()],
+            &[
+                sample_attribution("evt-pod", "image-resizer"),
+                workload_attribution("evt-w", WorkloadIdentity::Host),
+                workload_attribution("evt-w", leaf('b')),
+            ],
+        )
+        .await;
+        assert_eq!(envelope["schema_version"], "1.1.0");
+        let events = attribution_events(&envelope);
+        assert_eq!(events.len(), 3);
+
+        // The pod row keeps its 1.0.0 shape, with no `workload` key.
+        let pod = &events[0]["payload"];
+        assert_eq!(pod["subject"]["pod"], "payment-api");
+        assert!(pod.get("workload").is_none());
+        assert_eq!(pod["details"]["offender"]["pod"], "image-resizer");
+        assert!(
+            pod["details"].get("evidence").is_none(),
+            "pod rows keep their 1.0.0 details: {pod}"
+        );
+
+        for (event, offender) in [
+            (events[1], serde_json::json!({"kind": "host"})),
+            (
+                events[2],
+                serde_json::json!({"kind": "cgroup", "root": "agentos", "name": format!("agentd-exe_{}", "b".repeat(32))}),
+            ),
+        ] {
+            let p = &event["payload"];
+            assert!(p["subject"].is_null(), "{p}");
+            assert_eq!(
+                p["workload"],
+                serde_json::json!({"kind": "cgroup", "root": "agentos", "name": format!("agentd-exe_{}", "a".repeat(32))})
+            );
+            assert_eq!(
+                p["details"]["offender"],
+                serde_json::json!({ "workload": offender })
+            );
+            assert_eq!(p["details"]["stall_event_id"], "evt-w");
+            assert_eq!(p["details"]["evidence"]["offender"], "inferred");
+            assert_eq!(p["details"]["evidence"]["victim_stall"], "measured");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_roots_export_stays_1_0_0_and_skips_workload_rows() {
+        let envelope = export_once(
+            Vec::new(),
+            &[
+                workload_attribution("evt-w", crate::workload::WorkloadIdentity::Host),
+                sample_attribution("evt-pod", "image-resizer"),
+            ],
+        )
+        .await;
+        assert_eq!(envelope["schema_version"], "1.0.0");
+        let events = attribution_events(&envelope);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["payload"]["subject"]["pod"], "payment-api");
+        assert!(!envelope.to_string().contains("\"workload\""));
+    }
+
+    #[tokio::test]
+    async fn a_host_victim_is_never_exported() {
+        // The SQLite CHECK refuses this row, so it is built by hand: the
+        // exporter must hold the same line on its own.
+        let h = build_exporter_with_roots(
+            tempfile::tempdir().unwrap().path(),
+            "http://127.0.0.1:9/unused",
+            harness("http://127.0.0.1:9/unused").await.store,
+            vec!["agentos".into()],
+        )
+        .await;
+        let mut row = crate::incidents::ExportedAttribution {
+            id: 1,
+            victim_pod: String::new(),
+            victim_namespace: String::new(),
+            victim_workload: Some(crate::workload::WorkloadIdentity::Host),
+            offender_workload: Some(leaf('b')),
+            attribution: crate::incidents::StallAttribution {
+                offender_pod: String::new(),
+                offender_namespace: String::new(),
+                stall_us: 1,
+                attributed_stall_us: Some(1),
+                blame_score: 1.0,
+                timestamp: 1_700_000_000,
+                cpu_share: 1.0,
+                fork_count: 0,
+                short_job_count: 0,
+                event_id: None,
+            },
+        };
+        let v = serde_json::to_value(h.attribution_event(&row)).unwrap();
+        assert!(v["payload"].get("workload").is_none(), "{v}");
+        row.victim_workload = Some(leaf('a'));
+        let v = serde_json::to_value(h.attribution_event(&row)).unwrap();
+        assert_eq!(v["payload"]["workload"]["kind"], "cgroup");
+    }
+
+    #[tokio::test]
+    async fn a_workload_on_an_unconfigured_root_is_not_exported() {
+        // Written while `agentos` was configured; now only `other` is.
+        let envelope = export_once(
+            vec!["other".into()],
+            &[workload_attribution("evt-w", leaf('b'))],
+        )
+        .await;
+        let events = attribution_events(&envelope);
+        assert_eq!(events.len(), 1);
+        let p = &events[0]["payload"];
+        assert!(
+            p.get("workload").is_none(),
+            "victim root is unconfigured: {p}"
+        );
+        assert!(p["subject"].is_null());
+        assert!(p["details"]["offender"].get("workload").is_none(), "{p}");
     }
 
     #[tokio::test]

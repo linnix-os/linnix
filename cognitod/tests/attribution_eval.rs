@@ -687,7 +687,7 @@ async fn scan_loop_surfaces_a_stalling_pod_on_the_metrics_endpoint() {
     // Generous iteration budget: the loop is stopped by aborting the task once
     // the expected reading lands, so a slow runner delays the test rather than
     // ending the scan before the assertion can be made.
-    let monitor = PsiMonitor::new(k8s_ctx, context, None, 0, sink)
+    let monitor = PsiMonitor::new(Some(k8s_ctx), context, None, 0, sink)
         .with_cgroup_root(tmp.path())
         .with_max_iterations(60);
     let handle = tokio::spawn(monitor.run());
@@ -830,7 +830,7 @@ async fn scan_loop_sums_container_psi_deltas_before_thresholding_a_pod() {
         ),
     );
 
-    let monitor = cognitod::collectors::psi::PsiMonitor::new(k8s_ctx, context, None, 0, sink)
+    let monitor = cognitod::collectors::psi::PsiMonitor::new(Some(k8s_ctx), context, None, 0, sink)
         .with_cgroup_root(tmp.path())
         .with_max_iterations(60);
     let handle = tokio::spawn(monitor.run());
@@ -943,7 +943,7 @@ async fn scan_loop_attributes_stall_to_cgroup_peer_with_no_process_events() {
         Some(k8s_ctx.clone()),
     ));
 
-    let monitor = PsiMonitor::new(k8s_ctx, context, None, 0, sink)
+    let monitor = PsiMonitor::new(Some(k8s_ctx), context, None, 0, sink)
         .with_cgroup_root(tmp.path())
         .with_max_iterations(60);
     let handle = tokio::spawn(monitor.run());

@@ -5,3 +5,4 @@ pub mod memory_leak;
 pub mod oom_witness;
 pub mod psi;
 pub mod runqueue_starvation;
+pub mod workload_psi;

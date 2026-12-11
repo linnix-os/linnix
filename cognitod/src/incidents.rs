@@ -88,9 +88,45 @@ pub struct StallAttribution {
 #[derive(Debug, Clone)]
 pub struct ExportedAttribution {
     pub id: i64,
+    /// Empty when `victim_workload` is set: each side is a pod or a workload,
+    /// never both (the table's CHECK constraints enforce it).
     pub victim_pod: String,
     pub victim_namespace: String,
+    /// The victim on a configured cgroup root. `None` on a Kubernetes row.
+    pub victim_workload: Option<crate::workload::WorkloadIdentity>,
+    /// The offender on a configured cgroup root, `host` included. `None` on a
+    /// Kubernetes row, whose offender is `attribution.offender_pod`.
+    pub offender_workload: Option<crate::workload::WorkloadIdentity>,
     pub attribution: StallAttribution,
+}
+
+/// Reads one side's workload columns (`{side}_workload_kind/root/name`).
+/// `None` when the kind is NULL (a pod row) or the combination is one the
+/// CHECK constraints would refuse.
+fn workload_from_row(
+    row: &sqlx::sqlite::SqliteRow,
+    side: &str,
+) -> Option<crate::workload::WorkloadIdentity> {
+    let kind: Option<String> = row.get(format!("{side}_workload_kind").as_str());
+    let root: Option<String> = row.get(format!("{side}_workload_root").as_str());
+    let name: Option<String> = row.get(format!("{side}_workload_name").as_str());
+    crate::workload::WorkloadIdentity::from_columns(
+        kind.as_deref()?,
+        root.as_deref(),
+        name.as_deref(),
+    )
+}
+
+/// `namespace/pod`, or the workload's label, for logs.
+fn side_label(
+    workload: &Option<crate::workload::WorkloadIdentity>,
+    namespace: &str,
+    pod: &str,
+) -> String {
+    match workload {
+        Some(w) => w.label(),
+        None => format!("{namespace}/{pod}"),
+    }
 }
 
 /// Incident storage backed by SQLite
@@ -440,20 +476,31 @@ impl IncidentStore {
         &self,
         attr: &crate::collectors::psi::BlameAttribution,
     ) -> Result<i64, sqlx::Error> {
+        let victim_workload = attr.victim_workload.as_ref().map(|w| w.columns());
+        let offender_workload = attr.offender_workload.as_ref().map(|w| w.columns());
         let result = sqlx::query(
             r#"
             INSERT INTO stall_attributions (
                 victim_pod, victim_namespace, offender_pod, offender_namespace,
                 stall_us, blame_score, timestamp,
                 cpu_share, fork_count, short_job_count, attributed_stall_us,
-                event_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                event_id,
+                victim_workload_kind, victim_workload_root, victim_workload_name,
+                offender_workload_kind, offender_workload_root, offender_workload_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
-        .bind(&attr.victim_pod)
-        .bind(&attr.victim_namespace)
-        .bind(&attr.offender_pod)
-        .bind(&attr.offender_namespace)
+        // Each side is either a pod or a workload, never both: the table's
+        // CHECK constraints refuse a row with both, and an empty pod name
+        // bound beside a workload would pass as a pod row instead.
+        .bind(victim_workload.is_none().then_some(&attr.victim_pod))
+        .bind(victim_workload.is_none().then_some(&attr.victim_namespace))
+        .bind(offender_workload.is_none().then_some(&attr.offender_pod))
+        .bind(
+            offender_workload
+                .is_none()
+                .then_some(&attr.offender_namespace),
+        )
         .bind(attr.stall_us as i64)
         .bind(attr.blame_score)
         .bind(attr.timestamp as i64)
@@ -462,17 +509,29 @@ impl IncidentStore {
         .bind(attr.short_job_count as i64)
         .bind(attr.attributed_stall_us as i64)
         .bind(&attr.event_id)
+        .bind(victim_workload.map(|w| w.0))
+        .bind(victim_workload.and_then(|w| w.1))
+        .bind(victim_workload.and_then(|w| w.2))
+        .bind(offender_workload.map(|w| w.0))
+        .bind(offender_workload.and_then(|w| w.1))
+        .bind(offender_workload.and_then(|w| w.2))
         .execute(&self.pool)
         .await?;
 
         let id = result.last_insert_rowid();
         debug!(
-            "Inserted stall attribution #{}: {}/{} blamed {}/{} (score={:.2})",
+            "Inserted stall attribution #{}: {} blamed {} (score={:.2})",
             id,
-            attr.victim_namespace,
-            attr.victim_pod,
-            attr.offender_namespace,
-            attr.offender_pod,
+            side_label(
+                &attr.victim_workload,
+                &attr.victim_namespace,
+                &attr.victim_pod
+            ),
+            side_label(
+                &attr.offender_workload,
+                &attr.offender_namespace,
+                &attr.offender_pod
+            ),
             attr.blame_score
         );
         Ok(id)
@@ -895,7 +954,9 @@ impl IncidentStore {
             r#"
                 SELECT id, victim_pod, victim_namespace, offender_pod, offender_namespace,
                        stall_us, attributed_stall_us, blame_score, timestamp,
-                       cpu_share, fork_count, short_job_count, event_id
+                       cpu_share, fork_count, short_job_count, event_id,
+                       victim_workload_kind, victim_workload_root, victim_workload_name,
+                       offender_workload_kind, offender_workload_root, offender_workload_name
                 FROM stall_attributions
                 WHERE id > ?
                 ORDER BY id ASC
@@ -911,11 +972,20 @@ impl IncidentStore {
             .into_iter()
             .map(|r| ExportedAttribution {
                 id: r.get("id"),
-                victim_pod: r.get("victim_pod"),
-                victim_namespace: r.get("victim_namespace"),
+                // NULL on a workload row; the workload below names that side.
+                victim_pod: r.get::<Option<String>, _>("victim_pod").unwrap_or_default(),
+                victim_namespace: r
+                    .get::<Option<String>, _>("victim_namespace")
+                    .unwrap_or_default(),
+                victim_workload: workload_from_row(&r, "victim"),
+                offender_workload: workload_from_row(&r, "offender"),
                 attribution: StallAttribution {
-                    offender_pod: r.get("offender_pod"),
-                    offender_namespace: r.get("offender_namespace"),
+                    offender_pod: r
+                        .get::<Option<String>, _>("offender_pod")
+                        .unwrap_or_default(),
+                    offender_namespace: r
+                        .get::<Option<String>, _>("offender_namespace")
+                        .unwrap_or_default(),
                     stall_us: r.get::<i64, _>("stall_us").max(0) as u64,
                     attributed_stall_us: r
                         .get::<Option<i64>, _>("attributed_stall_us")
@@ -1335,6 +1405,8 @@ mod tests {
         for i in 0..3u64 {
             store
                 .insert_stall_attribution(&crate::collectors::psi::BlameAttribution {
+                    victim_workload: None,
+                    offender_workload: None,
                     event_id: format!("evt-{i}"),
                     victim_pod: "v".to_string(),
                     victim_namespace: "ns".to_string(),
@@ -1487,6 +1559,8 @@ mod tests {
 
     fn blame(offender: &str, ts: u64) -> crate::collectors::psi::BlameAttribution {
         crate::collectors::psi::BlameAttribution {
+            victim_workload: None,
+            offender_workload: None,
             event_id: format!("evt-{offender}"),
             victim_pod: "v".to_string(),
             victim_namespace: "ns".to_string(),
@@ -1839,5 +1913,63 @@ mod tests {
         assert_eq!(watermark, 2);
         let offenders: Vec<&str> = rows.iter().map(|r| r.offender_pod.as_str()).collect();
         assert_eq!(offenders, ["etl"]);
+    }
+
+    #[tokio::test]
+    async fn workload_attributions_round_trip_through_insert_and_export() {
+        use crate::workload::WorkloadIdentity;
+        let dir = tempfile::tempdir().unwrap();
+        let store = IncidentStore::new(dir.path().join("incidents.db"))
+            .await
+            .unwrap();
+        let leaf = |hex: char| WorkloadIdentity::Cgroup {
+            root: "a/b".into(),
+            name: format!("agentd-exe_{}", hex.to_string().repeat(32)),
+        };
+        let workload = |offender: WorkloadIdentity| {
+            let mut attr = blame("", 1_700_000_000);
+            attr.victim_pod.clear();
+            attr.victim_namespace.clear();
+            attr.offender_namespace.clear();
+            attr.victim_workload = Some(leaf('a'));
+            attr.offender_workload = Some(offender);
+            attr
+        };
+        store
+            .insert_stall_attribution(&blame("etl", 1_700_000_000))
+            .await
+            .unwrap();
+        store
+            .insert_stall_attribution(&workload(WorkloadIdentity::Host))
+            .await
+            .expect("a host offender row satisfies the CHECK constraints");
+        store
+            .insert_stall_attribution(&workload(leaf('b')))
+            .await
+            .expect("a cgroup offender row satisfies the CHECK constraints");
+
+        let rows = store
+            .export_attributions(0, 10)
+            .await
+            .expect("NULL pod columns must not fail the export query");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].victim_pod, "v");
+        assert_eq!(rows[0].attribution.offender_pod, "etl");
+        assert_eq!(rows[0].victim_workload, None);
+        assert_eq!(rows[0].offender_workload, None);
+        for row in &rows[1..] {
+            assert_eq!(row.victim_pod, "");
+            assert_eq!(row.attribution.offender_pod, "");
+            assert_eq!(row.victim_workload, Some(leaf('a')));
+        }
+        assert_eq!(rows[1].offender_workload, Some(WorkloadIdentity::Host));
+        assert_eq!(rows[2].offender_workload, Some(leaf('b')));
+
+        // The pod-victim API query sees only the pod row.
+        let (api, _) = store
+            .query_attributions_filtered("v", "ns", 1_699_999_999, 1_700_000_001, None, None)
+            .await
+            .unwrap();
+        assert_eq!(api.len(), 1);
     }
 }

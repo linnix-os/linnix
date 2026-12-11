@@ -14,6 +14,23 @@ use serde::Serialize;
 /// The wire contract version this exporter speaks.
 pub const SCHEMA_VERSION: &str = "1.0.0";
 
+/// Adds the `workload` identity for attributions on configured cgroup roots
+/// (`payload.workload` for the victim, `details.offender.workload` for the
+/// offender). Sent only when `[attribution] cgroup_roots` is non-empty, so
+/// a deployment without roots keeps producing 1.0.0 byte for byte, and an
+/// older edge never refuses it.
+pub const SCHEMA_VERSION_WORKLOADS: &str = "1.1.0";
+
+/// The schema version a batch carries: [`SCHEMA_VERSION_WORKLOADS`] when
+/// cgroup roots are configured, [`SCHEMA_VERSION`] otherwise.
+pub fn schema_version(cgroup_roots_configured: bool) -> &'static str {
+    if cgroup_roots_configured {
+        SCHEMA_VERSION_WORKLOADS
+    } else {
+        SCHEMA_VERSION
+    }
+}
+
 /// Attribution quality of a batch: `full` (eBPF attached) or `psi_only`.
 /// Serializes exactly as the schema's enum values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -162,6 +179,11 @@ pub struct DetectionPayload {
     pub detection_type: String,
     pub severity: Severity,
     pub subject: Option<WorkloadRef>,
+    /// The victim of a `stall_attribution` on a configured cgroup root
+    /// (schema 1.1.0). `subject` is then `None`. Omitted when `None`, so a
+    /// 1.0.0 body is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload: Option<crate::workload::WorkloadIdentity>,
     pub window: TimeRange,
     pub rule_name: String,
     pub action: DetectionAction,

@@ -22,6 +22,7 @@ pub mod schema;
 pub mod types;
 pub mod ui;
 pub mod utils;
+pub mod workload;
 
 pub use config::{Config, LoggingConfig, OfflineGuard, OutputConfig, RuntimeConfig};
 pub use incidents::{Incident, IncidentAnalyzer, IncidentStats, IncidentStore};

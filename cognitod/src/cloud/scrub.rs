@@ -107,13 +107,79 @@ pub fn scrub_value(value: &mut Value, policy: ScrubPolicy) {
     }
 }
 
+/// True when `value` is a `workload` object the hub may receive with process
+/// identity export off: exactly `{"kind":"host"}`, or exactly
+/// `{"kind":"cgroup","root":R,"name":N}` where R is a configured root and N
+/// an agentd leaf (`agentd-exe_<32 hex>` or `agentd-del_<32 hex>`). Any
+/// extra key, other name or unconfigured root fails.
+pub fn is_exportable_workload(value: &Value, roots: &[String]) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    match map.get("kind").and_then(Value::as_str) {
+        Some("host") => map.len() == 1,
+        Some("cgroup") => {
+            map.len() == 3
+                && map
+                    .get("root")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| roots.iter().any(|c| c == r))
+                && map
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::workload::is_agentd_leaf)
+        }
+        _ => false,
+    }
+}
+
+/// Drops every `workload` object, at any depth, that
+/// [`is_exportable_workload`] refuses. With process identity export on,
+/// workloads are kept as they are, like the other identity keys.
+///
+/// The key names `workload`, `kind`, `root` and `name` match no blocked key,
+/// so [`scrub_value`] leaves them alone and this is the only rule that
+/// governs them. Run it **before** [`scrub_value`]: that drops identity keys
+/// such as `pid` inside a workload, which would leave an exact shape behind
+/// a workload that should have been refused whole.
+pub fn scrub_workloads(value: &mut Value, roots: &[String], policy: ScrubPolicy) {
+    if policy.export_process_identity {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            // Case-insensitive, like `scrub_value`'s key matching.
+            map.retain(|key, v| {
+                !key.eq_ignore_ascii_case("workload") || is_exportable_workload(v, roots)
+            });
+            for child in map.values_mut() {
+                scrub_workloads(child, roots, policy);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_workloads(item, roots, policy);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Scrub an incident's `system_snapshot` JSON for export. Returns the
 /// scrubbed value (an object), or `None` when there is no snapshot or it
 /// isn't valid JSON — the caller then ships an empty details object rather
 /// than inventing one.
-pub fn scrub_snapshot(snapshot: Option<&str>, policy: ScrubPolicy) -> Option<Value> {
+///
+/// `workload` objects are checked against `roots` first, as on
+/// attributions: snapshots carry none today, so this is defense in depth.
+pub fn scrub_snapshot(
+    snapshot: Option<&str>,
+    policy: ScrubPolicy,
+    roots: &[String],
+) -> Option<Value> {
     let raw = snapshot?;
     let mut value: Value = serde_json::from_str(raw).ok()?;
+    scrub_workloads(&mut value, roots, policy);
     scrub_value(&mut value, policy);
     Some(value)
 }
@@ -243,10 +309,54 @@ mod tests {
 
     #[test]
     fn scrub_snapshot_returns_none_for_missing_or_invalid_json() {
-        assert!(scrub_snapshot(None, STRICT).is_none());
-        assert!(scrub_snapshot(Some("not json"), STRICT).is_none());
-        let v = scrub_snapshot(Some(r#"{"a": 1, "pid": 2}"#), STRICT).unwrap();
+        assert!(scrub_snapshot(None, STRICT, &[]).is_none());
+        assert!(scrub_snapshot(Some("not json"), STRICT, &[]).is_none());
+        let v = scrub_snapshot(Some(r#"{"a": 1, "pid": 2}"#), STRICT, &[]).unwrap();
         assert_eq!(v["a"], 1);
         assert!(v.get("pid").is_none());
+    }
+
+    #[test]
+    fn only_exact_workloads_on_configured_roots_survive() {
+        let roots = vec!["agentos".to_string()];
+        let name = format!("agentd-del_{}", "0".repeat(32));
+        let mut v = json!({
+            "a": {"workload": {"kind": "host"}},
+            "b": {"workload": {"kind": "cgroup", "root": "agentos", "name": name}},
+            "c": {"workload": {"kind": "host", "extra": 1}},
+            "d": {"workload": {"kind": "cgroup", "root": "agentos", "name": "nginx.service"}},
+            "e": {"workload": {"kind": "cgroup", "root": "other", "name": name}},
+            "f": {"workload": {"kind": "cgroup", "root": "agentos", "name": name, "pid": 1}},
+            "g": {"workload": "host"},
+            "h": {"cgroup": "/agentos/x", "cgroup_path": "/agentos/x", "pod": "p"},
+        });
+        // Workloads are checked first, as the exporter does: dropping `pid`
+        // first would turn "f" into an exact shape.
+        scrub_workloads(&mut v, &roots, STRICT);
+        scrub_value(&mut v, STRICT);
+        assert_eq!(v["a"]["workload"], json!({"kind": "host"}));
+        assert_eq!(v["b"]["workload"]["name"], name.as_str());
+        for k in ["c", "d", "e", "f", "g"] {
+            assert!(v[k].get("workload").is_none(), "{k}: {v}");
+        }
+        assert_eq!(v["h"], json!({"pod": "p"}), "cgroup keys are still dropped");
+
+        // The key is matched case-insensitively, and snapshots get the
+        // same check.
+        let mut v = json!({"Workload": {"kind": "host", "x": 1}});
+        scrub_workloads(&mut v, &roots, STRICT);
+        assert!(v.get("Workload").is_none(), "{v}");
+        let v = scrub_snapshot(
+            Some(r#"{"workload": {"kind": "cgroup", "root": "other", "name": "x"}, "a": 1}"#),
+            STRICT,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(v, json!({"a": 1}));
+
+        // Opt-in keeps workloads as they are.
+        let mut v = json!({"workload": {"kind": "cgroup", "root": "other", "name": "x"}});
+        scrub_workloads(&mut v, &roots, OPT_IN);
+        assert!(v.get("workload").is_some());
     }
 }

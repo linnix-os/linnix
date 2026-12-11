@@ -212,6 +212,9 @@ pub struct Config {
     pub privacy: PrivacyConfig,
     #[serde(default)]
     pub psi: PsiConfig,
+    /// Stall attribution on configured cgroup roots, outside Kubernetes.
+    #[serde(default)]
+    pub attribution: AttributionConfig,
     #[serde(default)]
     pub episode_capture: EpisodeCaptureConfig,
     #[serde(default)]
@@ -323,6 +326,13 @@ impl Config {
             anyhow::anyhow!("config file at {} could not be parsed: {e}", path.display())
         })?;
 
+        config.attribution.cgroup_roots =
+            crate::workload::normalize_roots(&config.attribution.cgroup_roots).map_err(|e| {
+                anyhow::anyhow!(
+                    "config file at {}: [attribution] cgroup_roots: {e}",
+                    path.display()
+                )
+            })?;
         config.warn_unknown_keys();
         config.telemetry.clamp_with_warning();
         config.apply_prometheus_compat();
@@ -698,6 +708,20 @@ impl OfflineGuard {
             true
         }
     }
+}
+
+/// `[attribution]`: pair stalls on configured cgroup roots, with or without
+/// Kubernetes.
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct AttributionConfig {
+    /// cgroup roots, relative to `/sys/fs/cgroup`, whose direct children are
+    /// workloads to pair on (for example `["sandboxes"]`). Each must be
+    /// relative, non-empty, not `/`, and free of `..`; cognitod refuses to
+    /// start otherwise. Normalized on load. Empty (the default) keeps
+    /// attribution exactly as it is without this section, and export stays on
+    /// schema 1.0.0.
+    #[serde(default)]
+    pub cgroup_roots: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -1704,6 +1728,49 @@ timeout_ms = 30000
             err.to_string().contains("could not be parsed"),
             "error should name the problem, got: {err}"
         );
+    }
+
+    #[test]
+    fn cgroup_roots_default_empty_and_normalize_on_load() {
+        assert!(Config::default().attribution.cgroup_roots.is_empty());
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "[api]\nlisten_addr = \"127.0.0.1:3000\"").unwrap();
+        let config = Config::load_from(file.path()).unwrap();
+        assert!(config.attribution.cgroup_roots.is_empty());
+        assert!(config.unknown.is_empty());
+
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "[attribution]\ncgroup_roots = [\"sandboxes/\", \"./a//b\"]"
+        )
+        .unwrap();
+        let config = Config::load_from(file.path()).unwrap();
+        assert_eq!(config.attribution.cgroup_roots, vec!["sandboxes", "a/b"]);
+        assert!(
+            !config.unknown.contains_key("attribution"),
+            "[attribution] must be a known section"
+        );
+    }
+
+    #[test]
+    fn invalid_cgroup_roots_refuse_to_start() {
+        for bad in [
+            "\"/\"",
+            "\"..\"",
+            "\"/sys/fs/cgroup/x\"",
+            "\"\"",
+            "\"a/../b\"",
+            "\"a\", \"a/b\"",
+        ] {
+            let mut file = NamedTempFile::new().unwrap();
+            writeln!(file, "[attribution]\ncgroup_roots = [{bad}]").unwrap();
+            let err = Config::load_from(file.path()).expect_err(bad);
+            assert!(
+                err.to_string().contains("cgroup_roots"),
+                "error should name the key, got: {err}"
+            );
+        }
     }
 
     #[test]
