@@ -63,6 +63,15 @@ attribution_threshold_ms = 100
 # unaffected either way.
 attribution_cooldown_seconds = 300
 
+[attribution]
+# cgroup roots, relative to /sys/fs/cgroup, whose direct children are agentd
+# executions (agentd-exe_<hex> / agentd-del_<hex>) to pair stalls on, with or
+# without Kubernetes. A stalled execution is paired with the other executions
+# and the host workloads competing for CPU; every offender outside the roots
+# is reported as one unnamed "host" row. Setting this switches cloud export to
+# schema 1.1.0, so upgrade the hub first. Empty (the default) changes nothing.
+# cgroup_roots = ["agentos"]
+
 [incidents]
 # Days of incident history to keep in the incident store. Rows older than
 # this are pruned once a day (and once shortly after startup). 0 or unset
