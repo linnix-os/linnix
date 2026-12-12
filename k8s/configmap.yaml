@@ -76,3 +76,8 @@ data:
     # always carry victim and offender pod names and namespaces (workload
     # identity). Disable [cloud] if pod names must not leave the node.
     # export_process_identity = false
+    # Seconds between heartbeats, also reported in each heartbeat as
+    # interval_seconds. Default 60; accepted 5 to 300. A value outside that range
+    # refuses to start. AgentOS nodes use 15 so the hub can bracket a short
+    # execution tightly; shorter intervals send proportionally more heartbeats.
+    # heartbeat_interval_seconds = 60

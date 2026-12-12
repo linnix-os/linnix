@@ -333,6 +333,15 @@ impl Config {
                     path.display()
                 )
             })?;
+        // Fail closed whether or not cloud export is enabled: a value the
+        // daemon would ignore today must not start being ignored differently
+        // the day `enabled` flips.
+        if let Some(problem) = config.cloud.heartbeat_interval_problem() {
+            return Err(anyhow::anyhow!(
+                "config file at {}: {problem}",
+                path.display()
+            ));
+        }
         config.warn_unknown_keys();
         config.telemetry.clamp_with_warning();
         config.apply_prometheus_compat();
@@ -401,6 +410,7 @@ impl Config {
             ));
         }
         problems.extend(config.telemetry.range_problems());
+        problems.extend(config.cloud.heartbeat_interval_problem());
         problems
     }
 
@@ -794,7 +804,7 @@ fn default_episode_capture_output_dir() -> String {
 /// `LINNIX_API_TOKEN` overrides `api.auth_token`. A token placed in the
 /// config file is readable by anyone who can read the file, so keep the
 /// file's permissions tight if you do.
-#[derive(Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone)]
 pub struct CloudConfig {
     /// Master switch. Default false — cloud export is strictly opt-in.
     #[serde(default)]
@@ -829,6 +839,12 @@ pub struct CloudConfig {
     /// never sees them.
     #[serde(default)]
     pub export_process_identity: bool,
+    /// Seconds between heartbeats, and the `interval_seconds` each heartbeat
+    /// reports. Default 60; accepted 5..=300. A value outside that range
+    /// refuses to load rather than being clamped (D6.1). AgentOS nodes set
+    /// 15 so a hub can bracket a short execution tightly.
+    #[serde(default = "default_heartbeat_interval_seconds")]
+    pub heartbeat_interval_seconds: u64,
     /// Keys present in `[cloud]` that no field matches. Captured rather
     /// than discarded so `warn_unknown_keys` and `Config::check` can name
     /// them — the same idiom as `[incidents]`.
@@ -836,7 +852,49 @@ pub struct CloudConfig {
     pub unknown: std::collections::BTreeMap<String, toml::Value>,
 }
 
+/// Default `[cloud] heartbeat_interval_seconds`.
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 60;
+/// Accepted `[cloud] heartbeat_interval_seconds`. The floor is the
+/// exporter's tick (`SEAL_INTERVAL_SECS`); the ceiling keeps the hub's
+/// coverage brackets (D7 rules 4 and 5) within five minutes.
+pub const HEARTBEAT_INTERVAL_RANGE: std::ops::RangeInclusive<u64> = 5..=300;
+
+fn default_heartbeat_interval_seconds() -> u64 {
+    DEFAULT_HEARTBEAT_INTERVAL_SECS
+}
+
+impl Default for CloudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: None,
+            tenant_id: None,
+            cluster_id: None,
+            node_id: None,
+            bearer_token: None,
+            export_process_identity: false,
+            heartbeat_interval_seconds: DEFAULT_HEARTBEAT_INTERVAL_SECS,
+            unknown: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
 impl CloudConfig {
+    /// `None` when `heartbeat_interval_seconds` is in range, otherwise the
+    /// problem, naming the field.
+    pub fn heartbeat_interval_problem(&self) -> Option<String> {
+        let v = self.heartbeat_interval_seconds;
+        if HEARTBEAT_INTERVAL_RANGE.contains(&v) {
+            None
+        } else {
+            Some(format!(
+                "[cloud] heartbeat_interval_seconds = {v} is out of range; it must be between {} and {} seconds",
+                HEARTBEAT_INTERVAL_RANGE.start(),
+                HEARTBEAT_INTERVAL_RANGE.end()
+            ))
+        }
+    }
+
     /// True when the exporter may start: explicitly enabled with an endpoint,
     /// a tenant, and a usable token from either source.
     pub fn usable(&self, env_token: Option<&str>) -> bool {
@@ -919,6 +977,10 @@ impl std::fmt::Debug for CloudConfig {
                 &self.bearer_token.as_deref().map(|_| "<redacted>"),
             )
             .field("export_process_identity", &self.export_process_identity)
+            .field(
+                "heartbeat_interval_seconds",
+                &self.heartbeat_interval_seconds,
+            )
             .field("unknown", &self.unknown)
             .finish()
     }
@@ -1751,6 +1813,48 @@ timeout_ms = 30000
             !config.unknown.contains_key("attribution"),
             "[attribution] must be a known section"
         );
+    }
+
+    #[test]
+    fn heartbeat_interval_defaults_to_60() {
+        assert_eq!(Config::default().cloud.heartbeat_interval_seconds, 60);
+        for body in [
+            "[api]\nlisten_addr = \"127.0.0.1:3000\"",
+            "[cloud]\nenabled = false",
+        ] {
+            let mut file = NamedTempFile::new().unwrap();
+            writeln!(file, "{body}").unwrap();
+            let config = Config::load_from(file.path()).unwrap();
+            assert_eq!(config.cloud.heartbeat_interval_seconds, 60, "{body}");
+            assert!(config.cloud.unknown.is_empty());
+        }
+    }
+
+    #[test]
+    fn heartbeat_interval_accepts_5_through_300_and_refuses_the_rest() {
+        for ok in [5u64, 15, 60, 300] {
+            let mut file = NamedTempFile::new().unwrap();
+            writeln!(file, "[cloud]\nheartbeat_interval_seconds = {ok}").unwrap();
+            let config = Config::load_from(file.path()).unwrap();
+            assert_eq!(config.cloud.heartbeat_interval_seconds, ok);
+            assert!(Config::check(file.path()).is_empty(), "{ok}");
+        }
+        for bad in [0u64, 4, 301, 3600] {
+            let mut file = NamedTempFile::new().unwrap();
+            writeln!(file, "[cloud]\nheartbeat_interval_seconds = {bad}").unwrap();
+            let err = Config::load_from(file.path()).expect_err("out of range must not load");
+            assert!(
+                err.to_string().contains("heartbeat_interval_seconds"),
+                "error should name the field, got: {err}"
+            );
+            let problems = Config::check(file.path());
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("[cloud] heartbeat_interval_seconds")),
+                "--check-config must flag {bad}: {problems:?}"
+            );
+        }
     }
 
     #[test]
