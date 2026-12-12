@@ -65,8 +65,6 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Seconds between heartbeat events (schema §10: 60s cadence).
-pub const HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// Normal batch flush cadence (schema §10: seal at 5 seconds).
 pub const SEAL_INTERVAL_SECS: u64 = 5;
 /// Max events per batch (schema §10).

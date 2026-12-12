@@ -36,7 +36,7 @@ use super::scrub::{
 use super::seal::{BatchSealer, PushOutcome, SealContext, SealIdentity, SealedBatch};
 use super::sender::{SendDecision, Sender, backoff_delay};
 use super::spool::{Spool, SpoolPriority};
-use super::{EXPORT_PULL_LIMIT, HEARTBEAT_INTERVAL_SECS, SEAL_INTERVAL_SECS};
+use super::{EXPORT_PULL_LIMIT, SEAL_INTERVAL_SECS};
 
 /// Everything the exporter needs, with secrets already resolved from config
 /// and environment. Deliberately has no `Debug` impl: it carries the token.
@@ -49,7 +49,13 @@ pub struct ExporterConfig {
     pub export_process_identity: bool,
     /// `[attribution] cgroup_roots`, normalized. Non-empty switches export to
     /// schema 1.1.0 and is the set of roots a workload may name.
+    /// Also sent in every heartbeat, so a hub knows which roots this node
+    /// watches (D7.2(a)).
     pub cgroup_roots: Vec<String>,
+    /// `[cloud] heartbeat_interval_seconds`, already range-checked at
+    /// config load (5..=300). Drives the heartbeat cadence and is the
+    /// `interval_seconds` each heartbeat reports.
+    pub heartbeat_interval_secs: u64,
     pub state_dir: PathBuf,
     pub quality: QualitySnapshot,
     /// Source of the kernel event-loss counters reported in heartbeats.
@@ -155,6 +161,13 @@ impl Exporter {
         store: Arc<IncidentStore>,
         blame: Arc<BlameMetrics>,
     ) -> Result<Self, String> {
+        if !crate::config::HEARTBEAT_INTERVAL_RANGE.contains(&config.heartbeat_interval_secs) {
+            return Err(format!(
+                "heartbeat interval {}s is outside {:?}",
+                config.heartbeat_interval_secs,
+                crate::config::HEARTBEAT_INTERVAL_RANGE
+            ));
+        }
         let identity = IdentityStore::load_or_create(
             &config.state_dir,
             config.cluster_id_override.as_deref(),
@@ -169,6 +182,7 @@ impl Exporter {
         let watermark = identity.export_watermark();
         let attribution_watermark = identity.attribution_watermark();
         let last_evictions = blame.evictions();
+        let heartbeat_interval = Duration::from_secs(config.heartbeat_interval_secs);
         let sealer = new_sealer(
             quality,
             &config.tenant_id,
@@ -188,7 +202,7 @@ impl Exporter {
             blame,
             start: Instant::now(),
             state_since: rfc3339(Utc::now().timestamp()),
-            last_heartbeat: Instant::now() - Duration::from_secs(HEARTBEAT_INTERVAL_SECS),
+            last_heartbeat: Instant::now() - heartbeat_interval,
             consecutive_failures: 0,
             last_evictions,
             oversize_dropped: 0,
@@ -279,7 +293,7 @@ impl Exporter {
 
         self.pull_attributions().await;
 
-        if self.last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS)
+        if self.last_heartbeat.elapsed() >= Duration::from_secs(self.config.heartbeat_interval_secs)
             && let Some(heartbeat) = self.heartbeat_event()
         {
             self.push_event(heartbeat, SpoolPriority::Heartbeat).await;
@@ -524,7 +538,7 @@ impl Exporter {
             occurred_at: rfc3339(Utc::now().timestamp()),
             detail_level: DetailLevel::Summary,
             payload: EventPayload::Heartbeat(HeartbeatPayload {
-                interval_seconds: HEARTBEAT_INTERVAL_SECS as u32,
+                interval_seconds: self.config.heartbeat_interval_secs as u32,
                 uptime_seconds: self.start.elapsed().as_secs(),
                 agent_status: match quality {
                     AttributionQuality::Full => AgentStatus::Healthy,
@@ -560,6 +574,7 @@ impl Exporter {
                     .loss_counters
                     .as_ref()
                     .map(|m| m.listener_queue_drops()),
+                cgroup_roots: self.config.cgroup_roots.clone(),
             }),
         })
     }
@@ -855,6 +870,16 @@ mod tests {
         store: Arc<IncidentStore>,
         cgroup_roots: Vec<String>,
     ) -> Exporter {
+        build_exporter_with(state_dir, endpoint, store, cgroup_roots, 60).await
+    }
+
+    async fn build_exporter_with(
+        state_dir: &std::path::Path,
+        endpoint: &str,
+        store: Arc<IncidentStore>,
+        cgroup_roots: Vec<String>,
+        heartbeat_interval_secs: u64,
+    ) -> Exporter {
         let blame = Arc::new(BlameMetrics::new("test-node"));
         let config = ExporterConfig {
             endpoint: endpoint.to_string(),
@@ -864,6 +889,7 @@ mod tests {
             node_id_override: Some("node_test".to_string()),
             export_process_identity: false,
             cgroup_roots,
+            heartbeat_interval_secs,
             state_dir: state_dir.to_path_buf(),
             loss_counters: None,
             quality: QualitySnapshot {
@@ -1029,6 +1055,164 @@ mod tests {
             hb["payload"]["rate_limited"], 0,
             "measured zero, so present"
         );
+    }
+
+    async fn exporter_with(roots: &[&str], interval: u64) -> (Exporter, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            IncidentStore::new(dir.path().join("incidents.db"))
+                .await
+                .unwrap(),
+        );
+        let exporter = build_exporter_with(
+            dir.path(),
+            "http://127.0.0.1:9/unused",
+            store,
+            roots.iter().map(|r| r.to_string()).collect(),
+            interval,
+        )
+        .await;
+        (exporter, dir)
+    }
+
+    /// Every key a 1.0.0 heartbeat carried before D7.2(a), with no loss
+    /// counter source.
+    const HEARTBEAT_1_0_0_KEYS: &[&str] = &[
+        "interval_seconds",
+        "uptime_seconds",
+        "agent_status",
+        "transport",
+        "ebpf_attached",
+        "btf_available",
+        "active_node",
+        "events_buffered",
+        "events_dropped_total",
+        "blame_series_active",
+        "blame_series_evicted_total",
+        "blame_series_evicted_delta",
+    ];
+
+    fn payload_keys(hb: &Value) -> Vec<String> {
+        hb["payload"].as_object().unwrap().keys().cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn heartbeat_carries_exactly_the_configured_roots() {
+        let (mut exporter, _dir) = exporter_with(&["agentos", "batch/jobs"], 60).await;
+        let hb = serde_json::to_value(exporter.heartbeat_event().unwrap()).unwrap();
+        assert_eq!(
+            hb["payload"]["cgroup_roots"],
+            serde_json::json!(["agentos", "batch/jobs"])
+        );
+        let mut expected: Vec<String> =
+            HEARTBEAT_1_0_0_KEYS.iter().map(|k| k.to_string()).collect();
+        expected.push("cgroup_roots".to_string());
+        expected.sort();
+        let mut keys = payload_keys(&hb);
+        keys.sort();
+        assert_eq!(keys, expected, "roots add one key and nothing else");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_without_roots_has_the_1_0_0_shape() {
+        let (mut exporter, _dir) = exporter_with(&[], 60).await;
+        let hb = serde_json::to_value(exporter.heartbeat_event().unwrap()).unwrap();
+        assert!(hb["payload"].get("cgroup_roots").is_none());
+        let mut keys = payload_keys(&hb);
+        keys.sort();
+        let mut expected: Vec<String> =
+            HEARTBEAT_1_0_0_KEYS.iter().map(|k| k.to_string()).collect();
+        expected.sort();
+        assert_eq!(keys, expected);
+    }
+
+    #[tokio::test]
+    async fn the_scrubber_keeps_heartbeat_roots() {
+        // Heartbeats are built from typed fields and are not passed through
+        // the scrubber today; this pins that the scrubber would keep the
+        // roots anyway, so routing heartbeats through it can't silently
+        // drop D7.2(a). `cgroup` is an identity key, `cgroup_roots` is not.
+        let (mut exporter, _dir) = exporter_with(&["agentos"], 60).await;
+        let hb = serde_json::to_value(exporter.heartbeat_event().unwrap()).unwrap();
+        let mut scrubbed = hb.clone();
+        let strict = ScrubPolicy::from_opt_in(false);
+        scrub_workloads(&mut scrubbed, &exporter.config.cgroup_roots, strict);
+        scrub_value(&mut scrubbed, strict);
+        assert_eq!(
+            scrubbed["payload"]["cgroup_roots"],
+            serde_json::json!(["agentos"])
+        );
+        assert_eq!(scrubbed, hb);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_reports_the_configured_interval() {
+        for interval in [5u64, 15, 300] {
+            let (mut exporter, _dir) = exporter_with(&[], interval).await;
+            let hb = serde_json::to_value(exporter.heartbeat_event().unwrap()).unwrap();
+            assert_eq!(hb["payload"]["interval_seconds"], interval);
+        }
+    }
+
+    #[tokio::test]
+    async fn exporter_refuses_an_out_of_range_interval() {
+        for interval in [4u64, 301] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(
+                IncidentStore::new(dir.path().join("incidents.db"))
+                    .await
+                    .unwrap(),
+            );
+            let mut config = ExporterConfig {
+                endpoint: "http://127.0.0.1:9/unused".to_string(),
+                token: "t".to_string(),
+                tenant_id: "tn".to_string(),
+                cluster_id_override: None,
+                node_id_override: Some("n".to_string()),
+                export_process_identity: false,
+                cgroup_roots: Vec::new(),
+                heartbeat_interval_secs: 60,
+                state_dir: dir.path().to_path_buf(),
+                loss_counters: None,
+                quality: QualitySnapshot {
+                    transport: "userspace".to_string(),
+                    btf_available: false,
+                    rss_probe: "unavailable".to_string(),
+                },
+            };
+            config.heartbeat_interval_secs = interval;
+            let blame = Arc::new(BlameMetrics::new("n"));
+            assert!(
+                Exporter::new(config, store, blame).await.is_err(),
+                "{interval}"
+            );
+        }
+    }
+
+    fn buffered_heartbeats(exporter: &Exporter) -> usize {
+        exporter
+            .sealer
+            .buffered_events()
+            .iter()
+            .filter(|e| e.event_type == EventType::Heartbeat)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn tick_heartbeats_on_the_configured_interval() {
+        // 6 s after the last heartbeat: due at 5 s, not at 60 s.
+        for (interval, expected) in [(5u64, 2usize), (60, 1)] {
+            let (mut exporter, _dir) = exporter_with(&[], interval).await;
+            exporter.tick().await; // first heartbeat, at start
+            assert_eq!(buffered_heartbeats(&exporter), 1);
+            exporter.last_heartbeat = Instant::now() - Duration::from_secs(6);
+            exporter.tick().await;
+            assert_eq!(
+                buffered_heartbeats(&exporter),
+                expected,
+                "interval {interval}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1535,6 +1719,33 @@ mod tests {
         let requests = edge.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         serde_json::from_slice(&gunzip(&requests[0].body)).unwrap()
+    }
+
+    fn shipped_heartbeat(envelope: &Value) -> &Value {
+        envelope["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["event_type"] == "heartbeat")
+            .expect("the first tick ships a heartbeat")
+    }
+
+    #[tokio::test]
+    async fn shipped_heartbeat_roots_track_the_schema_version() {
+        let envelope = export_once(vec!["agentos".into(), "a/b".into()], &[]).await;
+        assert_eq!(envelope["schema_version"], "1.1.0");
+        assert_eq!(
+            shipped_heartbeat(&envelope)["payload"]["cgroup_roots"],
+            serde_json::json!(["agentos", "a/b"])
+        );
+
+        let envelope = export_once(Vec::new(), &[]).await;
+        assert_eq!(envelope["schema_version"], "1.0.0");
+        assert!(
+            shipped_heartbeat(&envelope)["payload"]
+                .get("cgroup_roots")
+                .is_none()
+        );
     }
 
     #[tokio::test]

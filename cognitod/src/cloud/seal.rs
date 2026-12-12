@@ -333,6 +333,7 @@ mod tests {
                 rb_overflows: None,
                 rate_limited: None,
                 listener_queue_drops: None,
+                cgroup_roots: Vec::new(),
             }),
         }
     }

@@ -16,7 +16,8 @@ pub const SCHEMA_VERSION: &str = "1.0.0";
 
 /// Adds the `workload` identity for attributions on configured cgroup roots
 /// (`payload.workload` for the victim, `details.offender.workload` for the
-/// offender). Sent only when `[attribution] cgroup_roots` is non-empty, so
+/// offender), and the heartbeat's `cgroup_roots` (the configured roots,
+/// D7.2(a)). Sent only when `[attribution] cgroup_roots` is non-empty, so
 /// a deployment without roots keeps producing 1.0.0 byte for byte, and an
 /// older edge never refuses it.
 pub const SCHEMA_VERSION_WORKLOADS: &str = "1.1.0";
@@ -158,6 +159,13 @@ pub struct HeartbeatPayload {
     pub rate_limited: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listener_queue_drops: Option<u64>,
+    /// `[attribution] cgroup_roots`, as configured and normalized: the roots
+    /// this node pairs stalls on (schema 1.1.0, D7.2(a)). A hub reads them
+    /// from the heartbeats in a window to tell "no rows because nothing
+    /// stalled" from "no rows because this root isn't watched". Omitted when
+    /// no roots are configured, so 1.0.0 output is unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cgroup_roots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -358,12 +366,70 @@ mod tests {
                 rb_overflows: None,
                 rate_limited: None,
                 listener_queue_drops: None,
+                cgroup_roots: Vec::new(),
             }),
         };
         let v: serde_json::Value = serde_json::to_value(&event).unwrap();
         // No wrapper object: heartbeat fields sit directly under "payload".
         assert_eq!(v["payload"]["interval_seconds"], 60);
         assert!(v["payload"].get("heartbeat").is_none());
+    }
+
+    /// A fixed heartbeat, everything but `cgroup_roots`.
+    fn fixed_heartbeat(cgroup_roots: Vec<String>) -> Event {
+        Event {
+            event_id: "hb-node_a-7".to_string(),
+            event_idempotency_key: "e:hb:inst_a:7".to_string(),
+            event_type: EventType::Heartbeat,
+            occurred_at: rfc3339(1_760_000_000),
+            detail_level: DetailLevel::Summary,
+            payload: EventPayload::Heartbeat(HeartbeatPayload {
+                interval_seconds: 60,
+                uptime_seconds: 120,
+                agent_status: AgentStatus::Degraded,
+                transport: Transport::Userspace,
+                ebpf_attached: false,
+                btf_available: true,
+                active_node: true,
+                events_buffered: 3,
+                events_dropped_total: 4,
+                blame_series_active: 5,
+                blame_series_evicted_total: 6,
+                blame_series_evicted_delta: 1,
+                rb_overflows: Some(7),
+                rate_limited: Some(0),
+                listener_queue_drops: None,
+                cgroup_roots,
+            }),
+        }
+    }
+
+    /// Schema 1.0.0 output must not change by a byte (D7.2(a)). The golden
+    /// string was serialized by the code before `cgroup_roots` existed
+    /// (linnix 999956d), not by the code under test.
+    const HEARTBEAT_1_0_0_GOLDEN: &str = r#"{"event_id":"hb-node_a-7","event_idempotency_key":"e:hb:inst_a:7","event_type":"heartbeat","occurred_at":"2025-10-09T08:53:20.000Z","detail_level":"summary","payload":{"interval_seconds":60,"uptime_seconds":120,"agent_status":"degraded","transport":"userspace","ebpf_attached":false,"btf_available":true,"active_node":true,"events_buffered":3,"events_dropped_total":4,"blame_series_active":5,"blame_series_evicted_total":6,"blame_series_evicted_delta":1,"rb_overflows":7,"rate_limited":0}}"#;
+
+    #[test]
+    fn heartbeat_without_roots_is_byte_identical_to_1_0_0() {
+        assert_eq!(
+            serde_json::to_string(&fixed_heartbeat(Vec::new())).unwrap(),
+            HEARTBEAT_1_0_0_GOLDEN
+        );
+    }
+
+    #[test]
+    fn heartbeat_with_roots_carries_exactly_those_roots() {
+        let roots = vec!["agentos".to_string(), "a/b".to_string()];
+        let v = serde_json::to_value(fixed_heartbeat(roots)).unwrap();
+        assert_eq!(
+            v["payload"]["cgroup_roots"],
+            serde_json::json!(["agentos", "a/b"])
+        );
+        // Nothing else moves: the rest is the 1.0.0 payload.
+        let mut rest = v["payload"].as_object().unwrap().clone();
+        rest.remove("cgroup_roots");
+        let golden: serde_json::Value = serde_json::from_str(HEARTBEAT_1_0_0_GOLDEN).unwrap();
+        assert_eq!(&serde_json::Value::Object(rest), &golden["payload"]);
     }
 
     #[test]

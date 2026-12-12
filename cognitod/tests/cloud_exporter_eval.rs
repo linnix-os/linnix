@@ -125,6 +125,7 @@ fn exporter_config(
         node_id_override: Some("node-eval-1".to_string()),
         export_process_identity: false,
         cgroup_roots: Vec::new(),
+        heartbeat_interval_secs: 60,
         state_dir: state_dir.to_path_buf(),
         quality: QualitySnapshot {
             transport: "perf".to_string(),
