@@ -1,0 +1,132 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f155891..f0e14a1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -796,7 +796,7 @@ checksum = "a1d728cc89cf3aee9ff92b05e62b19ee65a02b5702cff7d5a377e32c6ae29d8d"
+
+ [[package]]
+ name = "cognitod"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "anyhow",
+  "async-trait",
+@@ -2104,7 +2104,7 @@ dependencies = [
+
+ [[package]]
+ name = "linnix-ai-ebpf-common"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "bytemuck",
+  "serde",
+@@ -2113,7 +2113,7 @@ dependencies = [
+
+ [[package]]
+ name = "linnix-ai-ebpf-ebpf"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "aya-ebpf",
+  "aya-log-ebpf",
+@@ -2123,7 +2123,7 @@ dependencies = [
+
+ [[package]]
+ name = "linnix-cli"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "assert_cmd",
+  "bytes",
+@@ -2142,7 +2142,7 @@ dependencies = [
+
+ [[package]]
+ name = "linnix-reasoner"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "anyhow",
+  "chrono",
+@@ -4929,7 +4929,7 @@ checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
+
+ [[package]]
+ name = "xtask"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "anyhow",
+ ]
+diff --git a/cognitod/Cargo.toml b/cognitod/Cargo.toml
+index 7d1be45..777783f 100644
+--- a/cognitod/Cargo.toml
++++ b/cognitod/Cargo.toml
+@@ -73,7 +73,8 @@ assets = [
+     ["../configs/linnix.toml", "etc/linnix/", "644"],
+     ["../configs/rules.yaml", "etc/linnix/", "644"],
+     ["../configs/systemd/linnix-cognitod.service", "lib/systemd/system/cognitod.service", "644"],
+-    ["../setup-llm.sh", "usr/share/linnix/", "755"],
++    ["target/release/linnix-ai-ebpf-ebpf", "usr/local/share/linnix/linnix-ai-ebpf-ebpf", "644"],
++    ["target/release/rss_trace", "usr/local/share/linnix/rss_trace", "644"],
+     ["../README.md", "usr/share/doc/cognitod/", "644"],
+ ]
+ conf-files = [
+@@ -93,7 +94,8 @@ assets = [
+     { source = "../configs/linnix.toml", dest = "/etc/linnix/linnix.toml", mode = "644", config = true },
+     { source = "../configs/rules.yaml", dest = "/etc/linnix/rules.yaml", mode = "644", config = true },
+     { source = "../configs/systemd/linnix-cognitod.service", dest = "/usr/lib/systemd/system/cognitod.service", mode = "644" },
+-    { source = "../setup-llm.sh", dest = "/usr/share/linnix/setup-llm.sh", mode = "755" },
++    { source = "target/bpfel-unknown-none/release/linnix-ai-ebpf-ebpf", dest = "/usr/local/share/linnix/linnix-ai-ebpf-ebpf", mode = "644" },
++    { source = "target/bpfel-unknown-none/release/rss_trace", dest = "/usr/local/share/linnix/rss_trace", mode = "644" },
+     { source = "../README.md", dest = "/usr/share/doc/cognitod/README.md", mode = "644" },
+ ]
+
+diff --git a/cognitod/debian/postinst b/cognitod/debian/postinst
+index de66cdb..c9b86ab 100755
+--- a/cognitod/debian/postinst
++++ b/cognitod/debian/postinst
+@@ -26,14 +26,11 @@ echo "╠═══════════════════════
+ echo "║                                                                ║"
+ echo "║  Next steps:                                                   ║"
+ echo "║                                                                ║"
+-echo "║  1. Download AI model (optional):                              ║"
+-echo "║     sudo /usr/share/linnix/setup-llm.sh                        ║"
+-echo "║                                                                ║"
+-echo "║  2. Start cognitod:                                            ║"
++echo "║  1. Start cognitod:                                            ║"
+ echo "║     sudo systemctl start cognitod                              ║"
+ echo "║     sudo systemctl enable cognitod                             ║"
+ echo "║                                                                ║"
+-echo "║  3. Verify:                                                    ║"
++echo "║  2. Verify:                                                    ║"
+ echo "║     curl http://localhost:3000/healthz                         ║"
+ echo "║                                                                ║"
+ echo "║  Configuration: /etc/linnix/linnix.toml                        ║"
+diff --git a/configs/systemd/linnix-cognitod.service b/configs/systemd/linnix-cognitod.service
+index a2b3090..14c0feb 100644
+--- a/configs/systemd/linnix-cognitod.service
++++ b/configs/systemd/linnix-cognitod.service
+@@ -10,11 +10,12 @@ Documentation=https://github.com/linnix-os/linnix
+ [Service]
+ Type=simple
+ EnvironmentFile=-/etc/linnix/linnix.env
+-ExecStart=/usr/local/bin/cognitod --config /etc/linnix/linnix.toml --handler rules:/etc/linnix/rules.toml
++ExecStart=/usr/bin/cognitod --handler rules:/etc/linnix/rules.yaml
+
+ # Environment variables
++Environment=LINNIX_CONFIG=/etc/linnix/linnix.toml
+ Environment=LINNIX_BPF_PATH=/usr/local/share/linnix/linnix-ai-ebpf-ebpf
+-Environment=LINNIX_RSS_TRACE_BPF_PATH=/usr/local/share/linnix/rss_trace.o
++Environment=LINNIX_RSS_TRACE_BPF_PATH=/usr/local/share/linnix/rss_trace
+ Environment=LINNIX_KERNEL_BTF=/sys/kernel/btf/vmlinux
+ Environment=LLM_ENDPOINT=http://127.0.0.1:8090/v1/chat/completions
+ Environment=LLM_MODEL=linnix-qwen-v1
+@@ -29,7 +30,8 @@ NoNewPrivileges=true
+ PrivateTmp=true
+ ProtectSystem=strict
+ ProtectHome=true
+-ReadWritePaths=/var/lib/linnix /var/log/linnix
++StateDirectory=linnix
++LogsDirectory=linnix
+ ProtectKernelTunables=true
+ ProtectKernelModules=true
+ ProtectControlGroups=true
