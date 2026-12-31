@@ -138,17 +138,10 @@ jobs:
 
       - name: Install packaging tools
         run: |
-          cargo install --locked cargo-deb cargo-generate-rpm
+          cargo install --locked cargo-deb --version 3.6.2
+          cargo install --locked cargo-generate-rpm --version 0.21.1
 
-      - name: Build DEB package
-        run: |
-          cargo deb --target ${{ matrix.rust_target }} -p cognitod --no-build
-          
-      - name: Build RPM package
-        run: |
-          cargo generate-rpm --target ${{ matrix.rust_target }} -p cognitod
-
-      - name: Rename packages
+      - name: Build DEB and RPM packages
         run: |
           mkdir -p packages
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -156,12 +149,11 @@ jobs:
           else
             VERSION=ci
           fi
-          
-          # DEB packages
-          cp target/${{ matrix.rust_target }}/debian/*.deb packages/cognitod_${VERSION}_${{ matrix.deb_arch }}.deb
-          
-          # RPM packages
-          cp target/${{ matrix.rust_target }}/generate-rpm/*.rpm packages/cognitod-${VERSION}.${{ matrix.rpm_arch }}.rpm
+
+          cargo deb --target ${{ matrix.rust_target }} -p cognitod --no-build \
+            --output "packages/cognitod_${VERSION}_${{ matrix.deb_arch }}.deb"
+          cargo generate-rpm --target ${{ matrix.rust_target }} -p cognitod \
+            --output "packages/cognitod-${VERSION}.${{ matrix.rpm_arch }}.rpm"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

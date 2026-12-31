@@ -90,8 +90,8 @@ priority = "optional"
 assets = [
     ["target/release/cognitod", "usr/bin/", "755"],
     ["target/release/linnix-cli", "usr/bin/", "755"],
-    ["target/bpfel-unknown-none/release/linnix-ai-ebpf-ebpf", "usr/local/share/linnix/", "644"],
-    ["target/bpfel-unknown-none/release/rss_trace", "usr/local/share/linnix/", "644"],
+    ["../target/bpfel-unknown-none/release/linnix-ai-ebpf-ebpf", "usr/local/share/linnix/", "644"],
+    ["../target/bpfel-unknown-none/release/rss_trace", "usr/local/share/linnix/", "644"],
     ["../configs/linnix.toml", "etc/linnix/", "644"],
     ["../configs/rules.yaml", "etc/linnix/", "644"],
     ["../configs/systemd/linnix-cognitod.service", "lib/systemd/system/cognitod.service", "644"],
