@@ -4,9 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-packages:
@@ -19,7 +22,7 @@ jobs:
             rust_target: x86_64-unknown-linux-gnu
             deb_arch: amd64
             rpm_arch: x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: aarch64
             rust_target: aarch64-unknown-linux-gnu
             deb_arch: arm64
@@ -38,7 +41,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev
+          sudo apt-get install -y pkg-config libssl-dev libclang-dev
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -73,8 +76,26 @@ jobs:
       - name: Install eBPF dependencies
         run: |
           rustup install nightly-2024-12-10
-          rustup component add rust-src --toolchain nightly-2024-12-10
-          cargo install bpf-linker --version 0.9.13 --locked
+          rustup component add rust-src llvm-tools-preview --toolchain nightly-2024-12-10
+
+      - name: Install LLVM 20
+        if: matrix.arch == 'x86_64'
+        run: |
+          curl -fsSLo llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 20
+          sudo apt-get install -y llvm-20-dev libpolly-20-dev
+          echo "LLVM_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+
+      - name: Install bpf-linker (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: cargo install bpf-linker --version 0.9.13 --locked
+
+      - name: Install bpf-linker (aarch64)
+        if: matrix.arch == 'aarch64'
+        run: |
+          curl -fsSLo bpf-linker.tar.zst https://github.com/aya-rs/bpf-linker/releases/download/v0.10.4/bpf-linker-aarch64-unknown-linux-musl.tar.zst
+          tar --zstd -xf bpf-linker.tar.zst
+          sudo install -m 755 "$(find . -maxdepth 2 -type f -name bpf-linker)" /usr/local/bin/bpf-linker
 
       - name: Build eBPF programs
         run: |
@@ -104,6 +125,7 @@ jobs:
           cp ../target/${{ matrix.rust_target }}/release/cognitod linnix-${{ matrix.arch }}-unknown-linux-gnu/
           cp ../target/${{ matrix.rust_target }}/release/linnix-cli linnix-${{ matrix.arch }}-unknown-linux-gnu/
           cp ../target/bpfel-unknown-none/release/linnix-ai-ebpf-ebpf linnix-${{ matrix.arch }}-unknown-linux-gnu/
+          cp ../target/bpfel-unknown-none/release/rss_trace linnix-${{ matrix.arch }}-unknown-linux-gnu/
           tar -czf linnix-${{ matrix.arch }}-unknown-linux-gnu.tar.gz linnix-${{ matrix.arch }}-unknown-linux-gnu/
           rm -rf linnix-${{ matrix.arch }}-unknown-linux-gnu
           ls -lh
@@ -116,7 +138,7 @@ jobs:
 
       - name: Install packaging tools
         run: |
-          cargo install cargo-deb cargo-generate-rpm
+          cargo install --locked cargo-deb cargo-generate-rpm
 
       - name: Build DEB package
         run: |
@@ -129,8 +151,11 @@ jobs:
       - name: Rename packages
         run: |
           mkdir -p packages
-          # Get version from tag
-          VERSION=${GITHUB_REF#refs/tags/v}
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            VERSION=${GITHUB_REF_NAME#v}
+          else
+            VERSION=ci
+          fi
           
           # DEB packages
           cp target/${{ matrix.rust_target }}/debian/*.deb packages/cognitod_${VERSION}_${{ matrix.deb_arch }}.deb
@@ -146,6 +171,7 @@ jobs:
 
   create-release:
     name: Create GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build-packages
     runs-on: ubuntu-latest
     permissions:
@@ -179,7 +205,7 @@ jobs:
           sha256sum -- *.tar.gz *.deb *.rpm *.cdx.json > SHA256SUMS
           cat SHA256SUMS
 
-      # Runs before the 'latest' symlinks exist so only real files are attested.
+      # Attest the canonical files before adding their download aliases.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -190,16 +216,15 @@ jobs:
             release-packages/*.cdx.json
             release-packages/SHA256SUMS
 
-      - name: Create symlinks for latest
+      - name: Create download aliases
         run: |
           cd release-packages
           VERSION=${GITHUB_REF#refs/tags/v}
           
-          # Create 'latest' symlinks for x86_64 only (ARM64 coming in v0.2.0)
-          ln -s cognitod_${VERSION}_amd64.deb cognitod_amd64.deb
-          ln -s cognitod-${VERSION}.x86_64.rpm cognitod.x86_64.rpm
-          ln -s cognitod_${VERSION}_arm64.deb cognitod_arm64.deb
-          ln -s cognitod-${VERSION}.aarch64.rpm cognitod.aarch64.rpm
+          ln cognitod_${VERSION}_amd64.deb cognitod_amd64.deb
+          ln cognitod-${VERSION}.x86_64.rpm cognitod.x86_64.rpm
+          ln cognitod_${VERSION}_arm64.deb cognitod_arm64.deb
+          ln cognitod-${VERSION}.aarch64.rpm cognitod.aarch64.rpm
 
       - name: Generate release notes
         id: release_notes
@@ -295,6 +320,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-packages/*
+          fail_on_unmatched_files: true
           body_path: release_notes.md
           draft: false
           prerelease: false
