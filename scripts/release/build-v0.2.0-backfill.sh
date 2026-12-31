@@ -17,6 +17,7 @@ fi
 
 mkdir "$output"
 git apply "$patch"
+lock_checksum=$(sha256sum -- Cargo.lock)
 
 target=x86_64-unknown-linux-gnu
 native_target=$(realpath -m "${CARGO_TARGET_DIR:-target}")
@@ -26,7 +27,7 @@ bpf_release=target/bpfel-unknown-none/release
 CARGO_TARGET_DIR="$native_target" cargo build --locked --release --target "$target" -p cognitod -p linnix-cli
 # The tagged xtask selects nightly-2024-12-10 for the eBPF compiler.
 CARGO_TARGET_DIR="$PWD/target" cargo xtask build-ebpf --release
-git apply --check --reverse "$patch"
+sha256sum --check <<< "$lock_checksum"
 
 bundle="linnix-$target"
 bundle_dir=$(mktemp -d)
@@ -41,6 +42,8 @@ CARGO_TARGET_DIR="$native_target" cargo deb --target "$target" -p cognitod --no-
     --output "$output/cognitod_0.2.0_amd64.deb"
 CARGO_TARGET_DIR="$native_target" cargo generate-rpm --target "$target" -p cognitod \
     --output "$output/cognitod-0.2.0.x86_64.rpm"
+
+sha256sum --check <<< "$lock_checksum"
 
 cd "$output"
 ln cognitod_0.2.0_amd64.deb cognitod_amd64.deb
