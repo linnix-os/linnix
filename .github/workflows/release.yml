@@ -150,6 +150,8 @@ jobs:
             VERSION=ci
           fi
 
+          install -m 644 target/bpfel-unknown-none/release/{linnix-ai-ebpf-ebpf,rss_trace} \
+            "target/${{ matrix.rust_target }}/release/"
           cargo deb --target ${{ matrix.rust_target }} -p cognitod --no-build \
             --output "packages/cognitod_${VERSION}_${{ matrix.deb_arch }}.deb"
           cargo generate-rpm --target ${{ matrix.rust_target }} -p cognitod \

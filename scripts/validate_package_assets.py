@@ -19,7 +19,7 @@ PACKAGE_OWNED_SYSTEMD_ENV_PATHS = {
 
 
 def is_build_output(source: str) -> bool:
-    return source in {"target", "../target"} or source.startswith(("target/", "../target/"))
+    return source == "target" or source.startswith("target/")
 
 
 def require_file(path: Path, label: str, errors: list[str]) -> None:
